@@ -29,9 +29,17 @@ fork/leaf 深链、thinking 折叠、工具块、hljs、marked —— 我们的�
    原型里只剩 3 行微调：`--toolPendingBg/--toolSuccessBg/--toolErrorBg`。
 2. **Mermaid** — `mermaid@11` ESM，轮询扫描 `pre code[class*="mermaid"]`，
    渲染成 SVG 并替换 `<pre>`；失败以红字显示，不吞错。
-3. **Picker overlay** — web-picker 式可拖动 FAB（显示 pick 数量）+ 可展开
-   面板：pick ON/OFF、按消息 pick（选区文本作摘录）、note 输入、发送。
-   产出 `{sessionId, msgId, excerpt}` 的 Pick coordinate
+3. **Picker overlay**（`overlay.ts`，一个自包含的注入脚本）——
+   web-picker 式可拖动 FAB（显示 pick 数量）+ 可展开面板：target
+   `<select>`、clear、✕、note 输入、`SEND`。没有模式开关：快照是只读的，
+   悬停任意 `[id^="entry-"]` 即显示 1px 虚线预览，点击即 pick（条目内存在
+   非折叠选区时用选区文本作摘录，否则用条目文本，上限 200 字）；再次点击
+   同一条目即丢弃该 msgId 的所有 pick。已 pick 的条目带 2px 琥珀色描边。
+   落在页面自身可交互元素上的点击（链接、按钮、行内 onclick 展开块）交给
+   页面处理，因此 tool 块照常展开。发送遵循 `src/core/wire.ts` 的 broker 契约 —— `hello` → `targets.list` →
+   `annotation.submit` → `ack{handoff_id}` —— 结果（或
+   `broker not reachable (is it running?)`）写在面板状态行，从不弹模态框。
+   pick 依旧是 `{sessionId, msgId, excerpt}` 的 Pick coordinate
    （见 CONTEXT.md "Session Snapshot Viewer"）。
 
 ## 稳定性风险（需要 adapter）

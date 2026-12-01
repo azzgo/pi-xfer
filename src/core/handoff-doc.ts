@@ -45,6 +45,9 @@ export interface HandoffPick {
   note?: string;
   /** web-picker v1.5 shift-group: shared id on every member of one group (absent on solo picks). */
   group?: string;
+  /** session-viewer Pick coordinate (CONTEXT.md): absent on web-picker DOM picks. */
+  sessionId?: string;
+  msgId?: string;
   /** web-picker v1.6: element attribute key/value pairs (values pre-truncated by the picker). */
   attributes?: Record<string, string>;
   ts?: number;
@@ -176,6 +179,7 @@ function pickSection(pick: HandoffPick): string[] {
     field("xpath", pick.xpath),
     field("text", pick.textPreview ?? ""),
   ];
+  if (pick.sessionId) lines.push(field("session", `${pick.sessionId} (msg: ${pick.msgId ?? "?"})`));
   const attrs = attrsField(pick);
   if (attrs) lines.push(field("attrs", attrs));
   lines.push(

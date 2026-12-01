@@ -113,7 +113,7 @@ export function parseSelection(answer: string, count: number): number {
 export interface CliDeps {
   generateSnapshot: (opts: GenerateOptions) => Promise<{ outputPath: string }>;
   tempSnapshotPath: () => string;
-  sweepOldSnapshots: () => Promise<void>;
+  sweepOldSnapshots: () => Promise<void> | string[];
   listSessions: (dir: string, limit?: number) => string[];
   sessionsDir: () => string;
   isTty: () => boolean;
@@ -195,7 +195,7 @@ export async function runCli(argv: readonly string[], overrides: Partial<CliDeps
   }
 
   try {
-    await deps.sweepOldSnapshots().catch(() => {});
+    await Promise.resolve(deps.sweepOldSnapshots()).catch(() => {});
     const outputPath = args.outputPath ?? deps.tempSnapshotPath();
     const result = await deps.generateSnapshot({ sessionFile, outputPath, themeName: args.themeName });
     deps.stdout(`wrote ${result.outputPath}`);

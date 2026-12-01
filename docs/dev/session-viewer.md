@@ -32,9 +32,19 @@ marked — the injection surface is strictly smaller.
    `--toolPendingBg/--toolSuccessBg/--toolErrorBg`.
 2. **Mermaid** — `mermaid@11` ESM, poll-scan `pre code[class*="mermaid"]`,
    render to SVG, replace the `<pre>`; failures surface as red text.
-3. **Picker overlay** — web-picker-style draggable FAB (pick count) +
-   expandable panel: pick ON/OFF, per-message pick with selection-based
-   excerpt, note input, send. Emits `{sessionId, msgId, excerpt}` Pick
+3. **Picker overlay** (`overlay.ts`, one self-contained injected script) —
+   web-picker-style draggable FAB (pick count) + expandable panel with a
+   target `<select>`, clear, ✕, note input and `SEND`. No mode gate: the
+   snapshot is read-only, so hovering any `[id^="entry-"]` shows a 1px dashed
+   preview and a click picks it (a non-collapsed selection inside the entry
+   becomes the excerpt, the entry text otherwise, 200 chars); clicking the
+   same entry again drops that msgId's picks. Picked entries carry a 2px
+   amber outline. Clicks that land on the page's own affordances (links,
+   buttons, the inline-onclick expanders) are left to the page, so expanding a
+   tool block still works. Send is the broker contract from `src/core/wire.ts` —
+   `hello` → `targets.list` → `annotation.submit` → `ack{handoff_id}` — with
+   the outcome (or `broker not reachable (is it running?)`) in the panel's
+   status line, never a modal. Picks stay `{sessionId, msgId, excerpt}` Pick
    coordinates (see CONTEXT.md "Session Snapshot Viewer").
 
 ## Stability risk (adapter required)

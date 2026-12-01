@@ -56,7 +56,7 @@ export interface SessionViewerOperations {
   generateSnapshot(opts: { sessionFile: string; outputPath: string; themeName?: string }): Promise<{ outputPath: string }>;
   openInBrowser(path: string): Promise<void>;
   tempSnapshotPath(): string;
-  sweepOldSnapshots(): Promise<void>;
+  sweepOldSnapshots(): Promise<void> | string[];
 }
 
 /** What `/xfer ssh` needs from the link layer — tests stub this instead of spawning real ssh. */
@@ -1016,7 +1016,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
           return;
         }
         try {
-          await sessionViewer.sweepOldSnapshots().catch(() => {});
+          await Promise.resolve(sessionViewer.sweepOldSnapshots()).catch(() => {});
           const outputPath = sessionViewer.tempSnapshotPath();
           const snapshot = await sessionViewer.generateSnapshot({ sessionFile, outputPath });
           await sessionViewer.openInBrowser(snapshot.outputPath);

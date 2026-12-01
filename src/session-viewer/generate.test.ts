@@ -62,31 +62,49 @@ describe("sessionIdFromJsonl", () => {
 });
 
 describe("injectPatches", () => {
-  it("puts the theme tweak and mermaid renderer before </head>", () => {
+  it("puts the theme tweak before </head> when no mermaid block exists", () => {
     const out = injectPatches(FIXTURE_HTML, "sess-1");
     const head = out.indexOf("</head>");
     const theme = out.indexOf("--toolPendingBg");
-    const mermaid = out.indexOf("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs");
     assert.ok(theme > 0 && theme < head);
-    assert.ok(mermaid > 0 && mermaid < head);
-    assert.ok(out.includes("mermaid.initialize({ startOnLoad: false, theme: 'neutral' })"));
-    assert.ok(out.includes("setInterval"));
-    assert.ok(out.includes("clearInterval"));
+    assert.ok(!out.includes("mermaid.initialize"), "no mermaid runtime without mermaid fences");
+  });
+
+  it("inlines the vendored mermaid runtime only when a mermaid block exists", () => {
+    const withFence = injectPatches(FIXTURE_HTML.replace("</head>", '<pre><code class="language-mermaid">graph TD</code></pre></head>'), "sess-1");
+    const head = withFence.indexOf("</head>");
+    const theme = withFence.indexOf("--toolPendingBg");
+    assert.ok(theme > 0 && theme < head);
+    assert.ok(withFence.includes("mermaid.initialize({ startOnLoad: false, theme: 'neutral' })"));
+    assert.ok(withFence.includes("setInterval"));
+    assert.ok(withFence.includes("clearInterval"));
+    assert.ok(!withFence.includes("cdn.jsdelivr.net"), "no CDN dependency — runtime is vendored");
+    assert.ok(withFence.length > 3_000_000, "the vendored runtime is inlined");
   });
 
   it("puts the picker overlay before </body>", () => {
     const out = injectPatches(FIXTURE_HTML, "sess-1");
     const body = out.indexOf("</body>");
-    const overlay = out.indexOf("xfer-session-view-submit");
+    const overlay = out.indexOf("type: 'annotation.submit'");
     assert.ok(overlay > 0 && overlay < body);
-    assert.ok(out.includes("'pick: OFF'"));
-    for (const fragment of ["#7c3aed", "#d97706", "2px solid #d97706"]) assert.ok(out.includes(fragment), fragment);
+    assert.ok(out.includes(".xfs-hover"));
+    assert.equal(out.includes("pick: ON"), false);
+    assert.equal(out.includes("pick: OFF"), false);
+    for (const fragment of ["#4f8cff", "#f59e0b", "2px solid #4f8cff", "#xfs-fab{position:fixed;top:24px;right:24px"]) {
+      assert.ok(out.includes(fragment), fragment);
+    }
   });
 
   it("embeds the sessionId as a JS string literal", () => {
     const out = injectPatches(FIXTURE_HTML, 'id"with"quotes');
-    assert.ok(out.includes('const sessionId = "id\\"with\\"quotes";'));
+    assert.ok(out.includes('var sessionId = "id\\"with\\"quotes";'));
     assert.equal(out.includes("__XFS_SESSION_ID__"), false);
+  });
+
+  it("does not let a sessionId break out of the script", () => {
+    const out = injectPatches(FIXTURE_HTML, "x</script><script>alert(1)</script>");
+    assert.equal(out.includes("<script>alert(1)"), false);
+    assert.ok(out.includes("\\u003c/script"));
   });
 
   it("keeps the original markup intact", () => {
@@ -99,7 +117,7 @@ describe("injectPatches", () => {
   it("prepends when </head> is missing and appends when </body> is missing", () => {
     const out = injectPatches("<div>bare</div>", "sess-1");
     assert.ok(out.indexOf("--toolPendingBg") < out.indexOf("<div>bare</div>"));
-    assert.ok(out.indexOf("xfer-session-view-submit") > out.indexOf("<div>bare</div>"));
+    assert.ok(out.indexOf("annotation.submit") > out.indexOf("<div>bare</div>"));
   });
 });
 
@@ -121,8 +139,8 @@ describe("generateSnapshot", () => {
     assert.equal(seen.length, 1);
     assert.equal(seen[0]!.themeName, "light");
     const html = fs.readFileSync(outputPath, "utf8");
-    assert.ok(html.includes("xfer-session-view-submit"));
-    assert.ok(html.includes('const sessionId = "sess-module";'));
+    assert.ok(html.includes("type: 'annotation.submit'"));
+    assert.ok(html.includes('var sessionId = "sess-module";'));
     assert.ok(html.includes('<div id="entry-m1">hi</div>'));
   });
 
@@ -159,7 +177,7 @@ describe("generateSnapshot", () => {
     );
 
     assert.deepEqual(calls, [`${sessionFile}->${outputPath}`]);
-    assert.ok(fs.readFileSync(outputPath, "utf8").includes('const sessionId = "sess-cli";'));
+    assert.ok(fs.readFileSync(outputPath, "utf8").includes('var sessionId = "sess-cli";'));
   });
 
   it("falls back to the CLI when the exporter throws", async () => {
@@ -183,6 +201,6 @@ describe("generateSnapshot", () => {
     );
 
     assert.equal(cliCalls, 1);
-    assert.ok(fs.readFileSync(outputPath, "utf8").includes("xfer-session-view-submit"));
+    assert.ok(fs.readFileSync(outputPath, "utf8").includes("type: 'annotation.submit'"));
   });
 });

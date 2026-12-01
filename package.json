@@ -44,6 +44,7 @@
     "dist/xfer-adapterd.cjs",
     "dist/xfer-adapterd.cjs.sha256",
     "dist/session-viewer.cjs",
+    "dist/vendor/mermaid.min.js",
     "dist/session-viewer.cjs.sha256",
     "dist/web-picker.user.js",
     "mcp-gateway.mjs",

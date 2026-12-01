@@ -1,0 +1,684 @@
+/**
+ * overlay.ts — the picker overlay injected into a session snapshot.
+ *
+ * Exported as a string so it stays one self-contained `<script>`: no imports,
+ * no framework, no build step. Interaction follows the web picker's no-mode
+ * philosophy (the snapshot is read-only, so picking is always on) and the
+ * broker wire contract (`hello` → `targets.list` → `annotation.submit`) from
+ * src/core/wire.ts. The chrome mirrors the web picker's panel (same palette,
+ * item cards, per-pick note, send box) without sharing its code.
+ */
+
+export const DEFAULT_BROKER_PORT = 4719;
+
+export interface OverlayScriptOptions {
+  sessionId: string;
+  brokerPort?: number;
+}
+
+function jsString(value: string): string {
+  return JSON.stringify(value).replace(/</g, "\\u003c");
+}
+
+function brokerPortOf(port: number | undefined): number {
+  if (typeof port !== "number" || !Number.isInteger(port) || port <= 0 || port > 65535) return DEFAULT_BROKER_PORT;
+  return port;
+}
+
+export function overlayScript(opts: OverlayScriptOptions): string {
+  const sessionId = jsString(opts.sessionId);
+  const brokerPort = brokerPortOf(opts.brokerPort);
+  return `<script>
+(function () {
+  'use strict';
+  var sessionId = ${sessionId};
+  var brokerPort = ${brokerPort};
+  var WIRE_VERSION = 0;
+  var ENTRY_PREFIX = 'entry-';
+  var EXCERPT_MAX = 200;
+  var FLASH_MS = 1200;
+  var UNREACHABLE = 'broker not reachable (is it running?)';
+  var DEFAULT_PROMPT = 'Act on the picked messages of this session snapshot: each pick names its msgId and carries the source excerpt. Follow each note; where a pick has no note, explain or address that message.';
+
+  var picks = [];
+
+  function composePrompt(noteText, currentPicks) {
+    var body = (noteText || '').trim();
+    if (!currentPicks.length) return body || DEFAULT_PROMPT;
+    var appendix = 'Picked from session ' + sessionId + ':' +
+      currentPicks.map(function (pick) {
+        return '\\n- ' + pick.msgId + ': ' + pick.excerpt.slice(0, 160);
+      }).join('');
+    return body ? body + '\\n\\n' + appendix : 'Please continue from these picked messages in session ' + sessionId + '.\\n' + appendix;
+  }
+  var status = '';
+  var ws = null;
+  var wsState = 'off';
+  var targetsId = '';
+  var submitId = '';
+  var submitTimer = 0;
+  var sending = false;
+  var connectTimer = 0;
+  var open = false;
+  var hovered = null;
+
+  var style = document.createElement('style');
+  style.textContent = [
+    '#xfs-fab,#xfs-panel{--wp-font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;--wp-mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--wp-ink:#0f172a;--wp-muted:#64748b;--wp-line:#e2e8f0;--wp-soft:#f8fafc;--wp-accent:#4f8cff;--wp-accent-deep:#3b76e8;--wp-green:#22c55e;--wp-amber:#f59e0b;--wp-radius:12px;--wp-shadow:0 1px 2px rgba(15,23,42,.05),0 16px 40px -12px rgba(15,23,42,.25)}',
+    '.xfs-hover{outline:1px dashed #94a3b8 !important;outline-offset:2px}',
+    '.xfs-picked{outline:2px solid #4f8cff !important;outline-offset:2px}',
+    '.xfs-flash{outline:2px solid #f59e0b !important;outline-offset:2px;transition:outline-color .15s ease}',
+    '#xfs-sel-hint{position:fixed;z-index:100000;padding:3px 8px;border-radius:6px;background:#0f172a;color:#f8fafc;font:12px var(--wp-font);pointer-events:none;display:none;}',
+    '#xfs-fab{position:fixed;top:24px;right:24px;z-index:99999;width:46px;height:46px;border-radius:50%;background:#fff;color:#4f8cff;border:2px solid #4f8cff;box-shadow:0 6px 20px rgba(15,23,42,.18);display:flex;align-items:center;justify-content:center;cursor:grab;user-select:none;touch-action:none;transition:transform .15s ease,box-shadow .15s ease}',
+    '#xfs-fab:hover{transform:translateY(-1px);box-shadow:0 10px 26px rgba(15,23,42,.22),0 0 0 3px rgba(79,140,255,.25)}',
+    '#xfs-fab .xfs-fabicon{font:600 20px/1 var(--wp-font);pointer-events:none}',
+    '#xfs-cnt{position:absolute;bottom:-6px;right:-6px;min-width:20px;height:20px;border-radius:10px;background:#4f8cff;color:#fff;font:700 11px/20px var(--wp-font);text-align:center;padding:0 5px;box-shadow:0 0 0 2px #fff;pointer-events:none;transition:background .2s,color .2s}',
+    '#xfs-cnt.xfs-zero{background:#e2e8f0;color:#64748b}',
+    '#xfs-panel{position:fixed;top:80px;right:24px;z-index:99998;width:348px;max-height:80vh;background:#fff;border:1px solid var(--wp-line);border-radius:var(--wp-radius);box-shadow:var(--wp-shadow);color:var(--wp-ink);font:13px/1.5 var(--wp-font);display:none;flex-direction:column}',
+    '#xfs-panel .xfs-ph{display:flex;align-items:center;gap:8px;padding:11px 14px;background:var(--wp-soft);border-bottom:1px solid var(--wp-line);user-select:none;border-radius:var(--wp-radius) var(--wp-radius) 0 0}',
+    '#xfs-panel .xfs-ph b{flex:1;font-size:13px;font-weight:600}',
+    '#xfs-panel .xfs-ph .xfs-cnt2{color:var(--wp-muted);font-size:11px}',
+    '#xfs-panel .xfs-ph button{background:transparent;color:var(--wp-muted);border:0;padding:3px 8px;border-radius:6px;font:600 12px var(--wp-font);cursor:pointer}',
+    '#xfs-panel .xfs-ph button:hover{background:#e8edf3;color:#334155}',
+    '#xfs-plist{overflow-y:auto;padding:10px;flex:1;font-size:12px;color:#475569}',
+    '#xfs-plist .xfs-empty{color:#94a3b8;text-align:center;padding:24px 0;font-size:12px}',
+    '#xfs-plist .xfs-item{border:1px solid var(--wp-line);border-radius:10px;padding:9px;margin-bottom:8px;background:#fff;transition:border-color .15s ease,box-shadow .15s ease}',
+    '#xfs-plist .xfs-item:hover{border-color:#c9d6ea;box-shadow:0 2px 8px rgba(15,23,42,.06)}',
+    '#xfs-plist .xfs-item .xfs-psel{display:flex;align-items:center;gap:6px;cursor:pointer}',
+    '#xfs-plist .xfs-item .xfs-msgid{flex:1;min-width:0;font:11px/1.5 var(--wp-mono);color:#475569;background:var(--wp-soft);border:1px solid var(--wp-line);padding:4px 7px;border-radius:6px;word-break:break-all;max-height:44px;overflow:auto}',
+    '#xfs-plist .xfs-item .xfs-psel:hover .xfs-msgid{border-color:#bfd4ff;background:#f4f8ff;color:var(--wp-accent-deep)}',
+    '#xfs-plist .xfs-item .xfs-jump{color:#94a3b8;font:11px var(--wp-mono);pointer-events:none}',
+    '#xfs-plist .xfs-item .xfs-pprev{color:#94a3b8;font-size:11px;margin:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#xfs-plist .xfs-item textarea{width:100%;min-height:34px;font:12px/1.5 var(--wp-font);padding:5px 8px;border:1px solid var(--wp-line);border-radius:8px;background:#fff;color:var(--wp-ink);outline:none;resize:vertical;transition:border-color .15s ease,box-shadow .15s ease}',
+    '#xfs-plist .xfs-item textarea:focus{border-color:var(--wp-accent);box-shadow:0 0 0 3px rgba(79,140,255,.14)}',
+    '#xfs-plist .xfs-item .xfs-prow{display:flex;justify-content:space-between;align-items:center;margin-top:6px}',
+    '#xfs-plist .xfs-item .xfs-pts{color:#94a3b8;font-size:10px;font-family:var(--wp-mono)}',
+    '#xfs-plist .xfs-item .xfs-del{background:none;border:0;color:#ef4444;font:600 11px var(--wp-font);padding:2px 8px;border-radius:6px;cursor:pointer}',
+    '#xfs-plist .xfs-item .xfs-del:hover{background:#fef2f2}',
+    '#xfs-sendbox{border-top:1px solid var(--wp-line);padding:12px 14px;display:flex;flex-direction:column;gap:7px;background:var(--wp-soft);border-radius:0 0 var(--wp-radius) var(--wp-radius)}',
+    '#xfs-sendbox .xfs-lbl{font-size:11px;font-weight:600;color:var(--wp-muted);letter-spacing:.02em}',
+    '#xfs-sendbox textarea{width:100%;min-height:44px;font:12.5px/1.5 var(--wp-font);padding:7px 10px;border:1px solid var(--wp-line);border-radius:8px;background:#fff;color:var(--wp-ink);outline:none;resize:vertical;transition:border-color .15s ease,box-shadow .15s ease}',
+    '#xfs-sendbox textarea:focus{border-color:var(--wp-accent);box-shadow:0 0 0 3px rgba(79,140,255,.14)}',
+    '#xfs-sendbox .xfs-trow{display:flex;gap:6px;align-items:center}',
+    '#xfs-sendbox .xfs-trow select{flex:1;min-width:0;border:1px solid var(--wp-line);border-radius:8px;padding:7px 10px;font:12.5px var(--wp-font);background:#fff;color:var(--wp-ink);outline:none}',
+    '#xfs-conn{font:700 10px/1 var(--wp-font);color:#cbd5e1}',
+    '#xfs-conn.on{color:var(--wp-green)}',
+    '#xfs-conn.connecting{color:var(--wp-amber)}',
+    '#xfs-connlabel{font:11px var(--wp-font);color:var(--wp-muted)}',
+    '#xfs-sendbox .xfs-trow button{background:transparent;border:0;color:var(--wp-muted);padding:4px 8px;border-radius:6px;cursor:pointer;font:600 13px var(--wp-font)}',
+    '#xfs-sendbox .xfs-trow button:hover{background:#e8edf3;color:#334155}',
+    '#xfs-sendbox .xfs-srow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:2px}',
+    '#xfs-status{flex:1 1 90px;min-width:0;color:var(--wp-muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#xfs-sendbox button{border:0;border-radius:8px;cursor:pointer;padding:7px 14px;font:600 12px var(--wp-font);transition:background .15s ease,box-shadow .15s ease}',
+    '#xfs-clear{background:#f1f5f9;color:var(--wp-muted)}',
+    '#xfs-clear:hover{background:#e2e8f0;color:#475569}',
+    '#xfs-send{background:var(--wp-accent);color:#fff;box-shadow:0 1px 3px rgba(79,140,255,.45)}',
+    '#xfs-send:hover{background:var(--wp-accent-deep)}',
+    '#xfs-send:disabled{background:#c4d5f7;box-shadow:none;cursor:not-allowed}'
+  ].join('\\n');
+  document.head.appendChild(style);
+
+  var fab = document.createElement('div');
+  fab.id = 'xfs-fab';
+  fab.title = 'session picks (drag to move, click to open)';
+  fab.innerHTML = '<span class="xfs-fabicon">\\u2726</span><span id="xfs-cnt" class="xfs-zero">0</span>';
+
+  var panel = document.createElement('div');
+  panel.id = 'xfs-panel';
+  panel.innerHTML =
+    '<div class="xfs-ph"><b>session picks</b><span class="xfs-cnt2" id="xfs-pcount"></span>' +
+      '<button id="xfs-pclose" title="close (esc)">\\u2715</button></div>' +
+    '<div id="xfs-plist"></div>' +
+    '<div id="xfs-sendbox">' +
+      '<div class="xfs-lbl">instruction (optional)</div>' +
+      '<textarea id="xfs-instruction" placeholder="what should the target do with these picks? (\\u2318/Ctrl+Enter to send)"></textarea>' +
+      '<div class="xfs-trow"><span class="xfs-lbl">target</span>' +
+        '<select id="xfs-targets"></select>' +
+        '<button id="xfs-refresh" title="connect to broker / refresh targets">\\u27f3</button></div>' +
+      '<div class="xfs-trow"><span id="xfs-conn" class="xfs-conn off">\\u25cf</span><span id="xfs-connlabel" class="xfs-connlabel">broker not connected</span></div>' +
+      '<div class="xfs-srow"><span id="xfs-status"></span>' +
+        '<button id="xfs-clear">clear</button>' +
+        '<button id="xfs-send">SEND</button></div>' +
+    '</div>';
+
+  var selHint = document.createElement('div');
+  selHint.id = 'xfs-sel-hint';
+  selHint.textContent = 'selected text becomes the excerpt';
+
+  document.body.append(fab, panel, selHint);
+
+  var counter = document.getElementById('xfs-cnt');
+  var pcount = document.getElementById('xfs-pcount');
+  var close = document.getElementById('xfs-pclose');
+  var list = document.getElementById('xfs-plist');
+  var instruction = document.getElementById('xfs-instruction');
+  var targets = document.getElementById('xfs-targets');
+  var refresh = document.getElementById('xfs-refresh');
+  var conn = document.getElementById('xfs-conn');
+  var connLabel = document.getElementById('xfs-connlabel');
+  var statusLine = document.getElementById('xfs-status');
+  var clear = document.getElementById('xfs-clear');
+  var send = document.getElementById('xfs-send');
+
+  function entryOf(node) {
+    if (!node || typeof node.closest !== 'function') return null;
+    return node.closest('[id^="' + ENTRY_PREFIX + '"]');
+  }
+  function msgIdOf(el) {
+    return el.id.slice(ENTRY_PREFIX.length);
+  }
+  function selectionIn(el) {
+    var sel = typeof getSelection === 'function' ? getSelection() : null;
+    if (!sel || sel.isCollapsed || !sel.anchorNode) return '';
+    if (!el.contains(sel.anchorNode)) return '';
+    return sel.toString();
+  }
+  function activeSelection() {
+    var sel = typeof getSelection === 'function' ? getSelection() : null;
+    if (!sel || sel.isCollapsed) return null;
+    return sel;
+  }
+  function isPicked(el) {
+    var msgId = msgIdOf(el);
+    return picks.some(function (pick) { return pick.msgId === msgId; });
+  }
+  function rectOf(el) {
+    var box = el.getBoundingClientRect();
+    return {
+      x: Math.round(box.left + window.scrollX),
+      y: Math.round(box.top + window.scrollY),
+      w: Math.round(box.width),
+      h: Math.round(box.height)
+    };
+  }
+  function interactiveTarget(target, entry) {
+    if (!target || typeof target.closest !== 'function') return false;
+    var hit = target.closest('[onclick],a[href],button,summary,input,select,textarea,label,details');
+    return Boolean(hit) && entry.contains(hit);
+  }
+
+  function syncOutlines() {
+    var pickedIds = {};
+    for (var i = 0; i < picks.length; i += 1) pickedIds[picks[i].msgId] = true;
+    var entries = document.querySelectorAll('[id^="' + ENTRY_PREFIX + '"]');
+    for (var j = 0; j < entries.length; j += 1) {
+      var el = entries[j];
+      if (pickedIds[msgIdOf(el)]) {
+        el.classList.add('xfs-picked');
+        el.classList.remove('xfs-hover');
+      } else {
+        el.classList.remove('xfs-picked');
+      }
+    }
+    if (hovered && pickedIds[msgIdOf(hovered)]) hovered.classList.remove('xfs-hover');
+  }
+
+  function placeSelHint(selection, entry) {
+    if (!selection) { selHint.style.display = 'none'; return; }
+    var range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+    var box = range ? range.getBoundingClientRect() : entry.getBoundingClientRect();
+    selHint.style.display = 'block';
+    selHint.style.left = Math.max(4, Math.min(window.innerWidth - 220, box.left)) + 'px';
+    selHint.style.top = Math.max(4, box.top - 26) + 'px';
+  }
+
+  function refreshHover(target) {
+    var entry = entryOf(target);
+    if (entry !== hovered) {
+      if (hovered) hovered.classList.remove('xfs-hover');
+      hovered = entry;
+    }
+    if (!entry) { selHint.style.display = 'none'; return; }
+    var selected = selectionIn(entry);
+    if (selected) {
+      entry.classList.remove('xfs-hover');
+      placeSelHint(activeSelection(), entry);
+      return;
+    }
+    selHint.style.display = 'none';
+    if (!isPicked(entry)) entry.classList.add('xfs-hover');
+  }
+
+  function togglePick(el) {
+    var msgId = msgIdOf(el);
+    var remaining = picks.filter(function (pick) { return pick.msgId !== msgId; });
+    if (remaining.length === picks.length) {
+      var excerpt = (selectionIn(el) || (el.textContent || '').trim()).slice(0, EXCERPT_MAX);
+      remaining.push({ sessionId: sessionId, msgId: msgId, excerpt: excerpt, note: '', rect: rectOf(el), ts: Date.now() });
+      status = '';
+    }
+    picks = remaining;
+    syncOutlines();
+    updateUi();
+  }
+
+  function unpick(msgId) {
+    picks = picks.filter(function (pick) { return pick.msgId !== msgId; });
+    status = '';
+    syncOutlines();
+    updateUi();
+  }
+
+  function jumpTo(msgId) {
+    var entry = document.getElementById(ENTRY_PREFIX + msgId);
+    if (!entry) { status = 'message not in this snapshot: ' + msgId; updateUi(); return; }
+    if (typeof entry.scrollIntoView === 'function') {
+      entry.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    entry.classList.add('xfs-flash');
+    setTimeout(function () { entry.classList.remove('xfs-flash'); }, FLASH_MS);
+  }
+
+  function pickPayload() {
+    return picks.map(function (pick) {
+      return {
+        sessionId: pick.sessionId,
+        msgId: pick.msgId,
+        excerpt: pick.excerpt,
+        note: pick.note || '',
+        selector: '#' + ENTRY_PREFIX + pick.msgId,
+        xpath: '//*[@id="' + ENTRY_PREFIX + pick.msgId + '"]',
+        textPreview: pick.excerpt,
+        rect: pick.rect
+      };
+    });
+  }
+
+  function renderList() {
+    list.textContent = '';
+    pcount.textContent = picks.length ? picks.length + (picks.length === 1 ? ' pick' : ' picks') : '';
+    if (!picks.length) {
+      var empty = document.createElement('div');
+      empty.className = 'xfs-empty';
+      empty.textContent = 'click messages in the snapshot to pick them';
+      list.appendChild(empty);
+      return;
+    }
+    picks.forEach(function (pick, index) {
+      var item = document.createElement('div');
+      item.className = 'xfs-item';
+      item.setAttribute('data-msgid', pick.msgId);
+
+      var head = document.createElement('div');
+      head.className = 'xfs-psel';
+      head.title = 'jump to this message';
+      var chip = document.createElement('span');
+      chip.className = 'xfs-msgid';
+      chip.textContent = '#' + (index + 1) + ' ' + pick.msgId;
+      var jump = document.createElement('span');
+      jump.className = 'xfs-jump';
+      jump.textContent = '\\u2197';
+      head.append(chip, jump);
+
+      var preview = document.createElement('div');
+      preview.className = 'xfs-pprev';
+      preview.textContent = pick.excerpt;
+
+      var noteBox = document.createElement('textarea');
+      noteBox.className = 'xfs-pnote';
+      noteBox.placeholder = 'note for this message\\u2026';
+      noteBox.value = pick.note || '';
+
+      var row = document.createElement('div');
+      row.className = 'xfs-prow';
+      var ts = document.createElement('span');
+      ts.className = 'xfs-pts';
+      ts.textContent = pick.ts ? new Date(pick.ts).toLocaleTimeString() : '';
+      var del = document.createElement('button');
+      del.className = 'xfs-del';
+      del.textContent = 'remove';
+      row.append(ts, del);
+
+      item.append(head, preview, noteBox, row);
+      list.appendChild(item);
+    });
+  }
+
+  list.addEventListener('input', function (event) {
+    var box = event.target;
+    if (!box || box.tagName !== 'TEXTAREA') return;
+    var item = box.closest ? box.closest('.xfs-item') : null;
+    if (!item) return;
+    var msgId = item.getAttribute('data-msgid');
+    for (var i = 0; i < picks.length; i += 1) {
+      if (picks[i].msgId !== msgId) continue;
+      picks[i].note = String(box.value || '').trim();
+      return;
+    }
+  });
+
+  list.addEventListener('click', function (event) {
+    var target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    var item = target.closest('.xfs-item');
+    if (!item) return;
+    var msgId = item.getAttribute('data-msgid');
+    if (target.closest('.xfs-del')) {
+      event.preventDefault();
+      unpick(msgId);
+      return;
+    }
+    if (target.closest('.xfs-psel')) {
+      event.preventDefault();
+      jumpTo(msgId);
+    }
+  });
+
+  function updateUi() {
+    counter.textContent = String(picks.length);
+    if (picks.length) counter.classList.remove('xfs-zero');
+    else counter.classList.add('xfs-zero');
+    send.textContent = sending ? 'sending\\u2026' : 'SEND';
+    send.disabled = sending || wsState === 'connecting';
+    statusLine.textContent = status;
+    if (conn) {
+      conn.className = 'xfs-conn ' + (wsState === 'on' ? 'on' : wsState === 'connecting' ? 'connecting' : 'off');
+      connLabel.textContent = wsState === 'on'
+        ? 'broker connected'
+        : wsState === 'connecting'
+          ? 'connecting\\u2026'
+          : 'broker not connected \\u2014 click \\u27f3 to connect';
+    }
+    renderList();
+  }
+
+  function place() {
+    var box = fab.getBoundingClientRect();
+    var width = panel.offsetWidth || 348;
+    var height = panel.offsetHeight || 420;
+    var left = Math.max(8, Math.min(box.right - width, window.innerWidth - width - 8));
+    var top = box.bottom + 10;
+    if (top + height > window.innerHeight - 8) top = Math.max(8, box.top - height - 10);
+    panel.style.left = left + 'px';
+    panel.style.top = top + 'px';
+    panel.style.bottom = 'auto';
+  }
+
+  function setOpen(next) {
+    open = next;
+    panel.style.display = open ? 'flex' : 'none';
+    if (!open) return;
+    place();
+    if (wsState === 'off') connect();
+    else if (wsState === 'on') requestTargets();
+  }
+
+  fab.onclick = function () {
+    if (fab.dataset.dragged) { fab.dataset.dragged = ''; return; }
+    setOpen(!open);
+  };
+
+  fab.onpointerdown = function (event) {
+    var startX = event.clientX, startY = event.clientY, start = fab.getBoundingClientRect();
+    var move = function (next) {
+      var dx = next.clientX - startX, dy = next.clientY - startY;
+      if (Math.abs(dx) + Math.abs(dy) > 4) fab.dataset.dragged = '1';
+      fab.style.left = Math.max(4, Math.min(window.innerWidth - 50, start.left + dx)) + 'px';
+      fab.style.top = Math.max(4, Math.min(window.innerHeight - 50, start.top + dy)) + 'px';
+      fab.style.right = 'auto';
+      fab.style.bottom = 'auto';
+    };
+    var up = function () {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      if (open) place();
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  };
+
+  close.onclick = function () { setOpen(false); };
+  refresh.onclick = function () {
+    if (wsState === 'off') { status = ''; connect(); updateUi(); return; }
+    if (wsState === 'on') { requestTargets(); updateUi(); return; }
+  };
+
+  clear.onclick = function () {
+    picks = [];
+    status = '';
+    syncOutlines();
+    updateUi();
+  };
+
+  document.addEventListener('keydown', function (event) {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      if (open && !sending) submit();
+      return;
+    }
+    if (event.key === 'Escape' && open) {
+      event.preventDefault();
+      setOpen(false);
+    }
+  }, true);
+
+  document.addEventListener('pointerover', function (event) {
+    if (event.target === fab || panel.contains(event.target)) return;
+    refreshHover(event.target);
+  }, true);
+
+  document.addEventListener('selectionchange', function () {
+    if (!hovered) return;
+    if (selectionIn(hovered)) { hovered.classList.remove('xfs-hover'); placeSelHint(activeSelection(), hovered); }
+    else { selHint.style.display = 'none'; if (!isPicked(hovered)) hovered.classList.add('xfs-hover'); }
+  });
+
+  document.addEventListener('click', function (event) {
+    if (event.target === fab || panel.contains(event.target) || selHint.contains(event.target)) return;
+    var entry = entryOf(event.target);
+    if (!entry) return;
+    if (interactiveTarget(event.target, entry)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    togglePick(entry);
+  }, true);
+
+  function connect() {
+    if (wsState !== 'off') return;
+    wsState = 'connecting';
+    status = 'connecting\\u2026';
+    updateUi();
+    connectTimer = setTimeout(function () {
+      if (wsState !== 'connecting') return;
+      wsState = 'off';
+      status = UNREACHABLE;
+      var stuck = ws;
+      ws = null;
+      try { if (stuck) stuck.close(); } catch (error) { /* already gone */ }
+      updateUi();
+    }, 3000);
+    var sock;
+    try {
+      sock = new WebSocket('ws://127.0.0.1:' + brokerPort + '/ws');
+    } catch (error) {
+      wsState = 'off';
+      status = UNREACHABLE;
+      updateUi();
+      return;
+    }
+    ws = sock;
+    sock.onopen = function () {
+      try {
+        sock.send(JSON.stringify({
+          v: WIRE_VERSION,
+          type: 'hello',
+          client: { ua: 'session-viewer', tab: { id: tabId(), url: location.href, title: document.title } }
+        }));
+      } catch (error) {
+        status = 'cannot send hello: ' + (error && error.message ? error.message : error);
+        updateUi();
+      }
+    };
+    sock.onmessage = function (event) {
+      var frame;
+      try { frame = JSON.parse(event.data); } catch (error) { return; }
+      if (!frame || typeof frame.type !== 'string') return;
+      if (frame.type === 'welcome') {
+        clearTimeout(connectTimer);
+        wsState = 'on';
+        status = 'connected';
+        requestTargets();
+        updateUi();
+        return;
+      }
+      if (frame.type === 'targets.result') {
+        if (frame.id !== targetsId) return;
+        targetsId = '';
+        fillTargets(Array.isArray(frame.targets) ? frame.targets : []);
+        return;
+      }
+      if (frame.type === 'ack') {
+        if (!submitId || frame.id !== submitId) return;
+        clearTimeout(submitTimer);
+        submitId = '';
+        sending = false;
+        var handoff = frame.result && frame.result.handoff_id ? frame.result.handoff_id : '?';
+        status = 'delivered ' + handoff;
+        picks.length = 0;
+        instruction.value = '';
+        updateUi();
+        setTimeout(function () { setOpen(false); status = ''; updateUi(); }, 900);
+        return;
+      }
+      if (frame.type === 'error') {
+        if (frame.id === targetsId) {
+          targetsId = '';
+          fillTargets([]);
+          status = 'targets failed: ' + (frame.message || frame.code || 'error');
+          updateUi();
+          return;
+        }
+        if (frame.id === submitId) {
+          clearTimeout(submitTimer);
+          submitId = '';
+          sending = false;
+          status = 'error: ' + (frame.message || frame.code || 'unknown');
+          updateUi();
+          return;
+        }
+        status = 'error: ' + (frame.message || frame.code || 'unknown');
+        updateUi();
+      }
+    };
+    sock.onerror = function () {
+      if (ws !== sock) return;
+      if (wsState === 'connecting') {
+        clearTimeout(connectTimer);
+        wsState = 'off';
+        status = UNREACHABLE;
+        updateUi();
+      }
+    };
+    sock.onclose = function () {
+      if (ws !== sock) return;
+      var handshaking = wsState === 'connecting';
+      clearTimeout(connectTimer);
+      ws = null;
+      wsState = 'off';
+      if (sending) {
+        clearTimeout(submitTimer);
+        submitId = '';
+        sending = false;
+      }
+      if (handshaking || status === 'connected') status = UNREACHABLE;
+      updateUi();
+    };
+  }
+
+  function tabId() {
+    var KEY = 'xfs.tabId';
+    try {
+      var existing = sessionStorage.getItem(KEY);
+      if (existing) return existing;
+      var created = 'tab-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      sessionStorage.setItem(KEY, created);
+      return created;
+    } catch (error) {
+      return 'tab-' + Date.now().toString(36);
+    }
+  }
+
+  function requestTargets() {
+    if (!ws || wsState !== 'on') return;
+    targetsId = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    try {
+      ws.send(JSON.stringify({ v: WIRE_VERSION, type: 'targets.list', id: targetsId }));
+    } catch (error) {
+      targetsId = '';
+    }
+  }
+
+  function fillTargets(rows) {
+    var previous = targets.value;
+    targets.textContent = '';
+    var valid = rows.filter(function (row) { return row && typeof row.name === 'string' && row.name !== ''; });
+    if (!valid.length) {
+      var none = document.createElement('option');
+      none.value = '';
+      none.textContent = 'no live session found';
+      targets.appendChild(none);
+      if (!status || status === 'connected') status = 'broker connected, but no live pi session \\u2014 open one first';
+      updateUi();
+      return;
+    }
+    valid.forEach(function (row) {
+      var option = document.createElement('option');
+      option.value = row.name;
+      option.textContent = row.cwd ? row.name + ' \\u2014 ' + row.cwd : row.name;
+      targets.appendChild(option);
+    });
+    if (previous) {
+      for (var i = 0; i < targets.options.length; i += 1) {
+        if (targets.options[i].value === previous) { targets.value = previous; break; }
+      }
+    }
+    if (!targets.value) targets.value = valid[0].name;
+    if (!status || status === 'connected') status = 'connected';
+    updateUi();
+  }
+
+  function submit() {
+    if (sending) return;
+    if (!picks.length) { status = 'pick at least one message'; updateUi(); return; }
+    var target = targets.value;
+    if (!target) { status = 'choose a target session'; updateUi(); return; }
+    if (wsState !== 'on' || !ws) { connect(); updateUi(); return; }
+    if (wsState !== 'on' || !ws) { status = 'connecting\\u2026'; updateUi(); return; }
+    sending = true;
+    status = 'sending\\u2026';
+    updateUi();
+    submitId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    var prompt = composePrompt(instruction.value, picks);
+    var frame = {
+      v: WIRE_VERSION,
+      type: 'annotation.submit',
+      id: submitId,
+      page: { url: location.href, title: document.title, ts: Date.now() },
+      picks: pickPayload(),
+      prompt: prompt,
+      target: { namespace: 'local', name: target }
+    };
+    submitTimer = setTimeout(function () {
+      if (!submitId) return;
+      submitId = '';
+      sending = false;
+      status = 'no ack from broker (timeout)';
+      updateUi();
+    }, 10000);
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch (error) {
+      clearTimeout(submitTimer);
+      submitId = '';
+      sending = false;
+      status = 'cannot send: ' + (error && error.message ? error.message : error);
+      updateUi();
+    }
+  }
+
+  send.onclick = submit;
+
+  updateUi();
+})();
+</script>`;
+}

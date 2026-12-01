@@ -17,7 +17,7 @@
 // Every builder is exported so artifact-freshness.test.ts can rebuild to a
 // temp file and assert the committed artifact is byte-identical (漏提交防线).
 import { build } from 'esbuild';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -224,9 +224,17 @@ async function main() {
   await buildBrokerDaemon();
   await buildAdminDaemon();
   await buildSessionViewer();
+  copySessionViewerVendor();
   console.log('dist/: mesh-runtime.cjs, xfer-adapterd.cjs, broker.cjs, admin.cjs, session-viewer.cjs, web-picker.user.js built');
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === (isAbsolute(process.argv[1]) ? process.argv[1] : join(process.cwd(), process.argv[1]))) {
   await main();
+}
+
+/** Copy the vendored mermaid runtime next to session-viewer.cjs. */
+export function copySessionViewerVendor(outfile = join(here, 'dist')) {
+  const dir = outfile.endsWith('.cjs') ? dirname(outfile) : outfile;
+  mkdirSync(join(dir, 'vendor'), { recursive: true });
+  copyFileSync(join(here, 'src/session-viewer/vendor/mermaid.min.js'), join(dir, 'vendor/mermaid.min.js'));
 }

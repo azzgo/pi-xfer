@@ -238,6 +238,7 @@ function pickSection(pick) {
     field("xpath", pick.xpath),
     field("text", pick.textPreview ?? "")
   ];
+  if (pick.sessionId) lines.push(field("session", `${pick.sessionId} (msg: ${pick.msgId ?? "?"})`));
   const attrs = attrsField(pick);
   if (attrs) lines.push(field("attrs", attrs));
   lines.push(
