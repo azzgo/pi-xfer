@@ -212,13 +212,19 @@ export function buildAdminDaemon(outfile = join(here, 'dist', 'admin.cjs')) {
   return buildDaemon('daemon/admin-main.ts', outfile);
 }
 
+/** Rebuild session-viewer.cjs (or any outfile) from src/session-viewer/cli.ts. */
+export function buildSessionViewer(outfile = join(here, 'dist', 'session-viewer.cjs')) {
+  return buildDaemon('src/session-viewer/cli.ts', outfile);
+}
+
 async function main() {
   await buildWebPicker();
   await buildMeshRuntime();
   await buildAdapterd();
   await buildBrokerDaemon();
   await buildAdminDaemon();
-  console.log('dist/: mesh-runtime.cjs, xfer-adapterd.cjs, broker.cjs, admin.cjs, web-picker.user.js built');
+  await buildSessionViewer();
+  console.log('dist/: mesh-runtime.cjs, xfer-adapterd.cjs, broker.cjs, admin.cjs, session-viewer.cjs, web-picker.user.js built');
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === (isAbsolute(process.argv[1]) ? process.argv[1] : join(process.cwd(), process.argv[1]))) {

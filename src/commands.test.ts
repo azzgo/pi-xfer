@@ -86,6 +86,8 @@ function harness(options: {
   meshConfigPath?: string;
   mesh?: any;
   sshLink?: import("./commands.ts").SshLinkOperations;
+  sessionViewer?: import("./commands.ts").SessionViewerOperations;
+  sessionFile?: string;
 } = {}): {
   description: string | undefined;
   handler: (args: string) => Promise<void>;
@@ -119,10 +121,12 @@ function harness(options: {
     meshConfigPath: options.meshConfigPath ?? path.join(tmpDir, "mesh.config.json"),
     mesh: options.mesh,
     sshLink: options.sshLink,
+    sessionViewer: options.sessionViewer,
   });
   assert.ok(def, "registerCommand was not captured");
   const ctx = {
     ui: { notify: (message: string, type?: string) => notifications.push({ message, type }) },
+    sessionManager: { getSessionFile: () => options.sessionFile },
   };
   return {
     description: def.description,
@@ -924,5 +928,83 @@ describe("xfer command: /xfer ssh completion", () => {
     const h = harness({ sshLink: stubSshLink().ops });
     const items = h.completions("ssh ") ?? [];
     assert.ok(!items.some(i => i.label === "out"));
+  });
+});
+
+/** Session-viewer tier stub — records the pipeline order the command drives. */
+function stubSessionViewer(options: {
+  tempPath?: string;
+  outputPath?: string;
+  generateError?: Error;
+  sweepError?: Error;
+} = {}): { ops: import("./commands.ts").SessionViewerOperations; calls: string[] } {
+  const calls: string[] = [];
+  const tempPath = options.tempPath ?? "/tmp/xfer-session-4242-abcdef.html";
+  const ops: import("./commands.ts").SessionViewerOperations = {
+    sweepOldSnapshots: async () => {
+      calls.push("sweep");
+      if (options.sweepError) throw options.sweepError;
+    },
+    tempSnapshotPath: () => {
+      calls.push("temp");
+      return tempPath;
+    },
+    generateSnapshot: async (opts) => {
+      calls.push(`generate:${opts.sessionFile}:${opts.outputPath}`);
+      if (options.generateError) throw options.generateError;
+      return { outputPath: options.outputPath ?? tempPath };
+    },
+    openInBrowser: async (file) => {
+      calls.push(`open:${file}`);
+    },
+  };
+  return { ops, calls };
+}
+
+describe("xfer command: /xfer session-view", () => {
+  it("refuses when the session has no file on disk", async () => {
+    const viewer = stubSessionViewer();
+    const h = harness({ sessionViewer: viewer.ops });
+    await h.handler("session-view");
+    assert.deepEqual(viewer.calls, []);
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /no active session file/);
+  });
+
+  it("sweeps, renders to the temp path, opens the result and reports it", async () => {
+    const sessionFile = path.join(tmpDir, "session-a.jsonl");
+    fs.writeFileSync(sessionFile, "");
+    const viewer = stubSessionViewer({ outputPath: "/tmp/generated.html" });
+    const h = harness({ sessionViewer: viewer.ops, sessionFile });
+    await h.handler("session-view");
+    assert.deepEqual(viewer.calls, [
+      "sweep",
+      "temp",
+      `generate:${sessionFile}:/tmp/xfer-session-4242-abcdef.html`,
+      "open:/tmp/generated.html",
+    ]);
+    assert.equal(h.notifications[0]?.type, "info");
+    assert.match(h.notifications[0]!.message, /\/tmp\/generated\.html/);
+  });
+
+  it("treats a failing sweep as non-fatal", async () => {
+    const sessionFile = path.join(tmpDir, "session-b.jsonl");
+    fs.writeFileSync(sessionFile, "");
+    const viewer = stubSessionViewer({ sweepError: new Error("tmpdir unreadable") });
+    const h = harness({ sessionViewer: viewer.ops, sessionFile });
+    await h.handler("session-view");
+    assert.ok(viewer.calls.some((call) => call.startsWith("open:")));
+    assert.equal(h.notifications[0]?.type, "info");
+  });
+
+  it("reports a generation failure instead of opening the browser", async () => {
+    const sessionFile = path.join(tmpDir, "session-c.jsonl");
+    fs.writeFileSync(sessionFile, "");
+    const viewer = stubSessionViewer({ generateError: new Error("render exploded") });
+    const h = harness({ sessionViewer: viewer.ops, sessionFile });
+    await h.handler("session-view");
+    assert.ok(!viewer.calls.some((call) => call.startsWith("open:")));
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /render exploded/);
   });
 });

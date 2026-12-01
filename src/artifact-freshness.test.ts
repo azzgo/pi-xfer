@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { buildAdapterd, buildAdminDaemon, buildBrokerDaemon, buildMeshRuntime, buildWebPicker } from "../build.mjs";
+import { buildAdapterd, buildAdminDaemon, buildBrokerDaemon, buildMeshRuntime, buildSessionViewer, buildWebPicker } from "../build.mjs";
 
 /**
  * freshness guard: rebuilds every committed artifact to temp files and
@@ -70,6 +70,21 @@ describe("committed artifact freshness", () => {
         fs.readFileSync(rebuilt).equals(fs.readFileSync(path.join(import.meta.dirname, "../dist/admin.cjs"))),
         true,
         "admin.cjs is stale — run `npm run build` and commit both the bundle and its .sha256",
+      );
+    } finally {
+      fs.rmSync(rebuilt, { force: true });
+      fs.rmSync(`${rebuilt}.sha256`, { force: true });
+    }
+  });
+
+  it("session-viewer.cjs rebuilds byte-identical from src/session-viewer/cli.ts", async () => {
+    const rebuilt = scratch("session-viewer.cjs");
+    try {
+      await buildSessionViewer(rebuilt);
+      assert.equal(
+        fs.readFileSync(rebuilt).equals(fs.readFileSync(path.join(import.meta.dirname, "../dist/session-viewer.cjs"))),
+        true,
+        "session-viewer.cjs is stale — run `npm run build` and commit both the bundle and its .sha256",
       );
     } finally {
       fs.rmSync(rebuilt, { force: true });

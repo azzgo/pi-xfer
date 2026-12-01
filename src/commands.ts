@@ -15,6 +15,9 @@ import type { MeshNamespaceInfo, MeshNode } from "./mesh/mesh.ts";
 import { ensureRunnerPool, listMeshNodes } from "./mesh/mesh-engine.ts";
 import { meshLegendLine, meshSelfAdvice, meshSelfStatus, meshStatusLines, meshTableLines, meshUnreachableLines, namespaceNote } from "./mesh/mesh-status.ts";
 import { loadMeshConfig, resolveMeshConfig } from "./mesh/mesh-config.ts";
+import { generateSnapshot } from "./session-viewer/generate.ts";
+import { openInBrowser } from "./session-viewer/open.ts";
+import { sweepOldSnapshots, tempSnapshotPath } from "./session-viewer/temp.ts";
 import { XFER_DIR } from "./core/constants.ts";
 import { endpointForName, listPeers, peerDescription } from "./core/utils.ts";
 import { linkStatus, listLinks, listOwnLinks, planSshUp, probeRemote, sshDown, sshUp, type LinkInfo, type SshLinkOptions, type SshUpPlan, type SshUpResult } from "./link/ssh-link.ts";
@@ -44,6 +47,16 @@ export interface XferCommandOptions {
   mesh?: MeshNode;
   /** Override for ssh-link operations (tests stub this instead of spawning real ssh). */
   sshLink?: SshLinkOperations;
+  /** Override for the session-viewer snapshot pipeline (tests inject stubs). */
+  sessionViewer?: SessionViewerOperations;
+}
+
+/** What `/xfer session-view` needs from the session-viewer tier. */
+export interface SessionViewerOperations {
+  generateSnapshot(opts: { sessionFile: string; outputPath: string; themeName?: string }): Promise<{ outputPath: string }>;
+  openInBrowser(path: string): Promise<void>;
+  tempSnapshotPath(): string;
+  sweepOldSnapshots(): Promise<void>;
 }
 
 /** What `/xfer ssh` needs from the link layer — tests stub this instead of spawning real ssh. */
@@ -121,6 +134,12 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
     };
   })();
   const board = registerBoard(pi, { boardDir: options.boardDir, getAuthor: () => controller.state.identity?.name ?? "unknown" });
+  const sessionViewer: SessionViewerOperations = options.sessionViewer ?? {
+    generateSnapshot,
+    openInBrowser,
+    tempSnapshotPath,
+    sweepOldSnapshots,
+  };
 
   pi.registerCommand("xfer", {
     description:
@@ -133,7 +152,8 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
       "  /xfer gc                 — reap zombie peer sockets (dead pid / no listener)\n" +
       "  /xfer broker <start|status|stop|logs> — broker daemon lifecycle (owns the page-tool channel)\n" +
       "  /xfer admin [stop]       — local web console (idempotent start + open URL)\n" +
-      "  /xfer doctor             — self-check the install (sockets / peers / broker / admin / mesh)",
+      "  /xfer doctor             — self-check the install (sockets / peers / broker / admin / mesh)\n" +
+      "  /xfer session-view       — render this session to a snapshot page and open it",
 
     getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
       // `/xfer board <TAB>` completes board subcommands, then card ids.
@@ -265,6 +285,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         { value: "board", label: "board", description: "Async collaboration board: list / new / read / write / del / clean / open" },
         { value: "gc", label: "gc", description: "Reap zombie peer sockets (dead pid / no listener)" },
         { value: "doctor", label: "doctor", description: "Self-check the install: socket dir / peers / broker / admin / mesh" },
+        { value: "session-view", label: "session-view", description: "Render this session to a snapshot page and open it in the browser" },
         { value: "status", label: "status", description: "Show listener status" },
         { value: "mesh", label: "mesh", description: "Mesh transport: status / up / down / list / <name> <request>" },
         { value: "ssh", label: "ssh", description: "SSH Link: in <host> [name...] / list <host> / status / down [host]" },
@@ -298,6 +319,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
           "   /xfer ssh in <host> [name...] | list <host> | status | down — ssh Link (bidirectional)\n" +
           "   /xfer gc                 — reap zombie peer sockets\n" +
           "   /xfer doctor             — self-check the install and print fix hints\n" +
+          "   /xfer session-view       — render this session to a snapshot page and open it\n" +
 
           "\n" +
           "💡 One-way, no wait. Declare the kind — a task comes back, a notification stays silent.",
@@ -983,6 +1005,25 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         }
 
         ctx.ui.notify(`Usage: /xfer board <list|new|read|write|del|clean|open>`, "error");
+        return;
+      }
+
+      // ── /xfer session-view (snapshot of the active session, opened in the browser) ──
+      if (cmd === "session-view") {
+        const sessionFile = ctx.sessionManager?.getSessionFile();
+        if (!sessionFile) {
+          ctx.ui.notify("❌ no active session file", "error");
+          return;
+        }
+        try {
+          await sessionViewer.sweepOldSnapshots().catch(() => {});
+          const outputPath = sessionViewer.tempSnapshotPath();
+          const snapshot = await sessionViewer.generateSnapshot({ sessionFile, outputPath });
+          await sessionViewer.openInBrowser(snapshot.outputPath);
+          ctx.ui.notify(`🖼️ Session snapshot: ${snapshot.outputPath}`, "info");
+        } catch (err) {
+          ctx.ui.notify(`❌ ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
         return;
       }
 

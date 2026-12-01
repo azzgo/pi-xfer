@@ -43,6 +43,8 @@
     "dist/mesh-runtime.cjs.sha256",
     "dist/xfer-adapterd.cjs",
     "dist/xfer-adapterd.cjs.sha256",
+    "dist/session-viewer.cjs",
+    "dist/session-viewer.cjs.sha256",
     "dist/web-picker.user.js",
     "mcp-gateway.mjs",
     "CONTEXT.md",
