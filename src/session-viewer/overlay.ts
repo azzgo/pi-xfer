@@ -75,7 +75,7 @@ export function overlayScript(opts: OverlayScriptOptions): string {
     '#xfs-cnt{position:absolute;bottom:-6px;right:-6px;min-width:20px;height:20px;border-radius:10px;background:#4f8cff;color:#fff;font:700 11px/20px var(--wp-font);text-align:center;padding:0 5px;box-shadow:0 0 0 2px #fff;pointer-events:none;transition:background .2s,color .2s}',
     '#xfs-cnt.xfs-zero{background:#e2e8f0;color:#64748b}',
     '#xfs-panel{position:fixed;top:80px;right:24px;z-index:99998;width:348px;max-height:80vh;background:#fff;border:1px solid var(--wp-line);border-radius:var(--wp-radius);box-shadow:var(--wp-shadow);color:var(--wp-ink);font:13px/1.5 var(--wp-font);display:none;flex-direction:column}',
-    '#xfs-panel .xfs-ph{display:flex;align-items:center;gap:8px;padding:11px 14px;background:var(--wp-soft);border-bottom:1px solid var(--wp-line);user-select:none;border-radius:var(--wp-radius) var(--wp-radius) 0 0}',
+    '#xfs-panel .xfs-ph{display:flex;align-items:center;gap:8px;padding:11px 14px;background:var(--wp-soft);border-bottom:1px solid var(--wp-line);user-select:none;cursor:move;border-radius:var(--wp-radius) var(--wp-radius) 0 0}',
     '#xfs-panel .xfs-ph b{flex:1;font-size:13px;font-weight:600}',
     '#xfs-panel .xfs-ph .xfs-cnt2{color:var(--wp-muted);font-size:11px}',
     '#xfs-panel .xfs-ph button{background:transparent;color:var(--wp-muted);border:0;padding:3px 8px;border-radius:6px;font:600 12px var(--wp-font);cursor:pointer}',
@@ -126,7 +126,7 @@ export function overlayScript(opts: OverlayScriptOptions): string {
   var panel = document.createElement('div');
   panel.id = 'xfs-panel';
   panel.innerHTML =
-    '<div class="xfs-ph"><b>session picks</b><span class="xfs-cnt2" id="xfs-pcount"></span>' +
+    '<div class="xfs-ph" id="xfs-phead"><b>session picks</b><span class="xfs-cnt2" id="xfs-pcount"></span>' +
       '<button id="xfs-pclose" title="close (esc)">\\u2715</button></div>' +
     '<div id="xfs-plist"></div>' +
     '<div id="xfs-sendbox">' +
@@ -149,6 +149,7 @@ export function overlayScript(opts: OverlayScriptOptions): string {
 
   var counter = document.getElementById('xfs-cnt');
   var pcount = document.getElementById('xfs-pcount');
+  var panelHeader = document.getElementById('xfs-phead');
   var close = document.getElementById('xfs-pclose');
   var list = document.getElementById('xfs-plist');
   var instruction = document.getElementById('xfs-instruction');
@@ -382,7 +383,21 @@ export function overlayScript(opts: OverlayScriptOptions): string {
     renderList();
   }
 
+  var panelMoved = false;
+
+  function clampToViewport(el, minW, minH) {
+    var rect = el.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    var x = Math.max(4, Math.min(window.innerWidth - Math.max(minW, rect.width) - 4, rect.left));
+    var y = Math.max(4, Math.min(window.innerHeight - Math.max(minH, rect.height) - 4, rect.top));
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    el.style.right = 'auto';
+    el.style.bottom = 'auto';
+  }
+
   function place() {
+    if (panelMoved) return;
     var box = fab.getBoundingClientRect();
     var width = panel.offsetWidth || 348;
     var height = panel.offsetHeight || 420;
@@ -391,7 +406,39 @@ export function overlayScript(opts: OverlayScriptOptions): string {
     if (top + height > window.innerHeight - 8) top = Math.max(8, box.top - height - 10);
     panel.style.left = left + 'px';
     panel.style.top = top + 'px';
+    panel.style.right = 'auto';
     panel.style.bottom = 'auto';
+  }
+
+  function makeDraggable(el, handle, opts) {
+    var o = opts || {};
+    var drag = null;
+    handle.addEventListener('pointerdown', function (event) {
+      if (event.button !== 0) return;
+      if (event.target.closest && event.target.closest('button, textarea, input, select')) return;
+      var rect = el.getBoundingClientRect();
+      drag = { sx: event.clientX, sy: event.clientY, ox: rect.left, oy: rect.top, moved: false };
+      event.preventDefault();
+    });
+    window.addEventListener('pointermove', function (event) {
+      if (!drag) return;
+      if (!drag.moved && Math.abs(event.clientX - drag.sx) + Math.abs(event.clientY - drag.sy) <= 4) return;
+      drag.moved = true;
+      var x = Math.max(4, Math.min(window.innerWidth - Math.max(o.minW || 48, el.offsetWidth) - 4, drag.ox + event.clientX - drag.sx));
+      var y = Math.max(4, Math.min(window.innerHeight - Math.max(o.minH || 28, el.offsetHeight) - 4, drag.oy + event.clientY - drag.sy));
+      el.style.left = x + 'px';
+      el.style.top = y + 'px';
+      el.style.right = 'auto';
+      el.style.bottom = 'auto';
+      el.style.transform = 'none';
+    }, true);
+    window.addEventListener('pointerup', function () {
+      if (!drag) return;
+      var moved = drag.moved;
+      drag = null;
+      if (moved && o.onMoved) o.onMoved();
+    }, true);
+    window.addEventListener('pointercancel', function () { drag = null; }, true);
   }
 
   function setOpen(next) {
@@ -399,8 +446,7 @@ export function overlayScript(opts: OverlayScriptOptions): string {
     panel.style.display = open ? 'flex' : 'none';
     if (!open) return;
     place();
-    if (wsState === 'off') connect();
-    else if (wsState === 'on') requestTargets();
+    if (wsState === 'on') requestTargets();
   }
 
   fab.onclick = function () {
@@ -408,24 +454,21 @@ export function overlayScript(opts: OverlayScriptOptions): string {
     setOpen(!open);
   };
 
-  fab.onpointerdown = function (event) {
-    var startX = event.clientX, startY = event.clientY, start = fab.getBoundingClientRect();
-    var move = function (next) {
-      var dx = next.clientX - startX, dy = next.clientY - startY;
-      if (Math.abs(dx) + Math.abs(dy) > 4) fab.dataset.dragged = '1';
-      fab.style.left = Math.max(4, Math.min(window.innerWidth - 50, start.left + dx)) + 'px';
-      fab.style.top = Math.max(4, Math.min(window.innerHeight - 50, start.top + dy)) + 'px';
-      fab.style.right = 'auto';
-      fab.style.bottom = 'auto';
-    };
-    var up = function () {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', up);
-      if (open) place();
-    };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up);
-  };
+  makeDraggable(fab, fab, {
+    minW: 50, minH: 50,
+    onMoved: function () { fab.dataset.dragged = '1'; if (open) place(); }
+  });
+
+  makeDraggable(panel, panelHeader, {
+    minW: 348, minH: 120,
+    onMoved: function () { panelMoved = true; }
+  });
+
+  window.addEventListener('resize', function () {
+    clampToViewport(fab, 50, 50);
+    if (open && panelMoved) clampToViewport(panel, 348, 120);
+    else if (open) place();
+  });
 
   close.onclick = function () { setOpen(false); };
   refresh.onclick = function () {
@@ -624,7 +667,7 @@ export function overlayScript(opts: OverlayScriptOptions): string {
     valid.forEach(function (row) {
       var option = document.createElement('option');
       option.value = row.name;
-      option.textContent = row.cwd ? row.name + ' \\u2014 ' + row.cwd : row.name;
+      option.textContent = row.name;
       targets.appendChild(option);
     });
     if (previous) {
@@ -679,6 +722,7 @@ export function overlayScript(opts: OverlayScriptOptions): string {
   send.onclick = submit;
 
   updateUi();
+  connect();
 })();
 </script>`;
 }

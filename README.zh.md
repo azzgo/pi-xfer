@@ -56,6 +56,7 @@ pi --xfer beta    # terminal 2
 | **Handoff 完整性** | 走 ssh Link 的 handoff 会带上发送端的 `docSha256`；接收方对自己写入的字节取哈希，并在 ack 中报告 `integrity: verified \| mismatch`，结果会出现在发送返回值里。它证明的是这一帧的正文原样过了线——不是这段文本在取哈希之前从未被改写（见 `docs/adr/0021`） |
 | **Board** | 机器本地的异步协作卡片（`/xfer board`）；只追加的条目，由人清理（见 `docs/adr/0014`） |
 | **Web picker** | Tampermonkey 用户脚本 + 本地 broker：拾取页面元素、录制交互时段、作为 handoff 提交（见 `docs/dev/web-picker.zh.md`） |
+| **CDP picker** | `/xfer view picker <url>` 启动 Chrome 并通过 CDP 把 web-picker 注入页面——不需要 Tampermonkey，也不需要任何用户脚本管理器。专用的持久 profile（`<xfer dir>/cdp-profile`）让页面的登录状态跨次保留；只对该 origin 预授权 auto-link（write ops 保持关闭） |
 | **MCP gateway** | `mcp-gateway.mjs`——一个 stdio MCP server，通过 fork adapter CLI 把 `xfer_send` / `xfer_mesh_send` / `xfer_list` 暴露给任何 MCP 宿主。不绑定 socket：只发送，因此不会出现在 `/xfer list` 中（见 `docs/guides/mcp-gateway.zh.md`） |
 
 直接从 raw URL 安装用户脚本（`.user.js` 后缀会触发 Tampermonkey 的安装提示）：<https://raw.githubusercontent.com/azzgo/pi-xfer/main/dist/web-picker.user.js>

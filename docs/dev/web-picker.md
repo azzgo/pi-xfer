@@ -213,6 +213,38 @@ after the page mutates; the overlay only reports what the page currently shows.
 > The script only ever talks to `127.0.0.1` (`@connect` header). Nothing is
 > sent anywhere until you explicitly connect the broker and click 发送.
 
+## CDP injection (no Tampermonkey)
+
+`/xfer view picker <url>` launches your own Chrome with the SAME committed
+userscript injected over the DevTools Protocol — for pages you would rather
+not hand to a userscript manager at all:
+
+```bash
+/xfer view picker https://example.com/app
+```
+
+- **Binary** — `XFER_CHROME` wins, then the platform defaults
+  (`google-chrome-stable` / `google-chrome` / `chromium` / `chromium-browser` on
+  Linux, the app bundles on macOS, the Program Files / LocalAppData paths on
+  Windows). When none is found the error lists every location it probed.
+- **Profile** — a dedicated, persistent `<xfer dir>/cdp-profile`, so the page's
+  login state survives across invocations. Chrome's debugging port is ephemeral
+  (`--remote-debugging-port=0`); the real one is read back from
+  `<profile>/DevToolsActivePort` and reported in the toast.
+- **Injection** — a GM shim stands in for Tampermonkey (`GM_getValue` /
+  `GM_setValue` over `localStorage` under `xfer.gm.*`, plus `GM_addStyle`,
+  `GM_setClipboard`, menu commands collected into an array, `unsafeWindow`),
+  then the userscript body (`// ==UserScript==` header stripped) runs on every
+  navigation of that tab, ending with `window.__xferPickerInjected = true` —
+  the flag the command waits for before it reports success.
+- **Authorisation** — auto-link is pre-seeded for the launched origin only
+  (`wp.autoLink.<origin>`); write ops stay OFF, because a command line cannot
+  consent to an agent clicking around your page. Tick 「允许 agent 操作本页」 in
+  the picker's settings when you want them.
+- **Broker** — `/xfer broker start` must already be up; the command refuses
+  without it, and seeds `wp.brokerUrl` with this broker's actual port, so an
+  ephemeral-port fallback still works.
+
 ## Start the broker
 
 ```bash

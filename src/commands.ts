@@ -18,6 +18,7 @@ import { loadMeshConfig, resolveMeshConfig } from "./mesh/mesh-config.ts";
 import { generateSnapshot } from "./session-viewer/generate.ts";
 import { openInBrowser } from "./session-viewer/open.ts";
 import { sweepOldSnapshots, tempSnapshotPath } from "./session-viewer/temp.ts";
+import { launchWithPicker, type CdpLaunchResult } from "./view/cdp-browser.ts";
 import { XFER_DIR } from "./core/constants.ts";
 import { endpointForName, listPeers, peerDescription } from "./core/utils.ts";
 import { linkStatus, listLinks, listOwnLinks, planSshUp, probeRemote, sshDown, sshUp, type LinkInfo, type SshLinkOptions, type SshUpPlan, type SshUpResult } from "./link/ssh-link.ts";
@@ -49,9 +50,16 @@ export interface XferCommandOptions {
   sshLink?: SshLinkOperations;
   /** Override for the session-viewer snapshot pipeline (tests inject stubs). */
   sessionViewer?: SessionViewerOperations;
+  /** Override for `/xfer view picker` (tests stub the CDP launch). */
+  viewPicker?: ViewPickerOperations;
 }
 
-/** What `/xfer session-view` needs from the session-viewer tier. */
+/** What `/xfer view picker` needs from the CDP browser tier. */
+export interface ViewPickerOperations {
+  launchWithPicker(url: string, options?: { brokerUrl?: string; xferDir?: string }): Promise<CdpLaunchResult>;
+}
+
+/** What `/xfer view session` needs from the session-viewer tier. */
 export interface SessionViewerOperations {
   generateSnapshot(opts: { sessionFile: string; outputPath: string; themeName?: string }): Promise<{ outputPath: string }>;
   openInBrowser(path: string): Promise<void>;
@@ -140,6 +148,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
     tempSnapshotPath,
     sweepOldSnapshots,
   };
+  const viewPicker: ViewPickerOperations = options.viewPicker ?? { launchWithPicker };
 
   pi.registerCommand("xfer", {
     description:
@@ -153,7 +162,8 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
       "  /xfer broker <start|status|stop|logs> — broker daemon lifecycle (owns the page-tool channel)\n" +
       "  /xfer admin [stop]       — local web console (idempotent start + open URL)\n" +
       "  /xfer doctor             — self-check the install (sockets / peers / broker / admin / mesh)\n" +
-      "  /xfer session-view       — render this session to a snapshot page and open it",
+      "  /xfer view session       — render this session to a snapshot page and open it\n" +
+      "  /xfer view picker <url>  — launch Chrome with the web-picker injected over CDP (no Tampermonkey)",
 
     getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
       // `/xfer board <TAB>` completes board subcommands, then card ids.
@@ -276,6 +286,18 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         ].filter(i => i.label.startsWith(subPrefix));
         return items.length > 0 ? items : null;
       }
+      // `/xfer view <TAB>` completes the view subcommand group.
+      if (prefix === "view" || prefix.startsWith("view ")) {
+        if (prefix === "view") {
+          return [{ value: "view", label: "view", description: "Browser views: session (snapshot page) / picker <url> (Chrome + injected web-picker)" }];
+        }
+        const subPrefix = prefix.slice("view ".length).replace(/^\s+/, "");
+        const items: AutocompleteItem[] = [
+          { value: "view session", label: "session", description: "Render this session to a snapshot page and open it in the browser" },
+          { value: "view picker", label: "picker", description: "Launch Chrome with the web-picker injected over CDP (no Tampermonkey): /xfer view picker <url>" },
+        ].filter(i => i.label.startsWith(subPrefix));
+        return items.length > 0 ? items : null;
+      }
       const all: AutocompleteItem[] = [
         { value: "list", label: "list", description: "List available peers" },
         { value: "name", label: "name", description: "Show or set this agent's name" },
@@ -285,7 +307,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         { value: "board", label: "board", description: "Async collaboration board: list / new / read / write / del / clean / open" },
         { value: "gc", label: "gc", description: "Reap zombie peer sockets (dead pid / no listener)" },
         { value: "doctor", label: "doctor", description: "Self-check the install: socket dir / peers / broker / admin / mesh" },
-        { value: "session-view", label: "session-view", description: "Render this session to a snapshot page and open it in the browser" },
+        { value: "view", label: "view", description: "Browser views: session (snapshot page) / picker <url> (Chrome + injected web-picker)" },
         { value: "status", label: "status", description: "Show listener status" },
         { value: "mesh", label: "mesh", description: "Mesh transport: status / up / down / list / <name> <request>" },
         { value: "ssh", label: "ssh", description: "SSH Link: in <host> [name...] / list <host> / status / down [host]" },
@@ -319,7 +341,9 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
           "   /xfer ssh in <host> [name...] | list <host> | status | down — ssh Link (bidirectional)\n" +
           "   /xfer gc                 — reap zombie peer sockets\n" +
           "   /xfer doctor             — self-check the install and print fix hints\n" +
-          "   /xfer session-view       — render this session to a snapshot page and open it\n" +
+          "   /xfer view               — open this session or a live page in a browser\n" +
+          "     · view session          — render this session to a snapshot page and open it\n" +
+          "     · view picker <url>     — launch Chrome with the web-picker injected over CDP\n" +
 
           "\n" +
           "💡 One-way, no wait. Declare the kind — a task comes back, a notification stays silent.",
@@ -1008,22 +1032,91 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         return;
       }
 
-      // ── /xfer session-view (snapshot of the active session, opened in the browser) ──
-      if (cmd === "session-view") {
-        const sessionFile = ctx.sessionManager?.getSessionFile();
-        if (!sessionFile) {
-          ctx.ui.notify("❌ no active session file", "error");
+      // ── /xfer view session|picker (browser views) ──
+      if (cmd === "view") {
+        const sub = parts[1];
+        const usage =
+          "Usage: /xfer view session         — render this session to a snapshot page and open it\n" +
+          "       /xfer view picker <url>    — launch Chrome with the web-picker injected over CDP\n" +
+          "                                    (no Tampermonkey; needs /xfer broker start)";
+        if (!sub || sub === "help") {
+          ctx.ui.notify(usage, "info");
           return;
         }
-        try {
-          await Promise.resolve(sessionViewer.sweepOldSnapshots()).catch(() => {});
-          const outputPath = sessionViewer.tempSnapshotPath();
-          const snapshot = await sessionViewer.generateSnapshot({ sessionFile, outputPath });
-          await sessionViewer.openInBrowser(snapshot.outputPath);
-          ctx.ui.notify(`🖼️ Session snapshot: ${snapshot.outputPath}`, "info");
-        } catch (err) {
-          ctx.ui.notify(`❌ ${err instanceof Error ? err.message : String(err)}`, "error");
+
+        if (sub === "session") {
+          if (parts.length > 2) {
+            ctx.ui.notify("Usage: /xfer view session — no arguments; the session file comes from this session", "error");
+            return;
+          }
+          const sessionFile = ctx.sessionManager?.getSessionFile();
+          if (!sessionFile) {
+            ctx.ui.notify("❌ no active session file", "error");
+            return;
+          }
+          try {
+            await Promise.resolve(sessionViewer.sweepOldSnapshots()).catch(() => {});
+            const outputPath = sessionViewer.tempSnapshotPath();
+            const snapshot = await sessionViewer.generateSnapshot({ sessionFile, outputPath });
+            await sessionViewer.openInBrowser(snapshot.outputPath);
+            ctx.ui.notify(`🖼️ Session snapshot: ${snapshot.outputPath}`, "info");
+          } catch (err) {
+            ctx.ui.notify(`❌ ${err instanceof Error ? err.message : String(err)}`, "error");
+          }
+          return;
         }
+
+        if (sub === "picker") {
+          const rawUrl = parts[2];
+          if (!rawUrl || parts.length > 3) {
+            ctx.ui.notify(
+              "Usage: /xfer view picker <url> — one http(s) URL; the browser opens with the web-picker already injected",
+              "error",
+            );
+            return;
+          }
+          let target: URL;
+          try {
+            target = new URL(rawUrl);
+          } catch {
+            ctx.ui.notify(`❌ Not a URL: ${rawUrl} — give an absolute http(s) URL`, "error");
+            return;
+          }
+          if (target.protocol !== "http:" && target.protocol !== "https:") {
+            ctx.ui.notify(`❌ /xfer view picker takes http(s) only, got ${target.protocol}`, "error");
+            return;
+          }
+          const broker = await brokerManager.probe();
+          if (!broker) {
+            ctx.ui.notify(
+              "❌ The broker is not running — the picker has nothing to send to.\n" +
+                "   Start it with /xfer broker start, then retry.",
+              "error",
+            );
+            return;
+          }
+          try {
+            const result = await viewPicker.launchWithPicker(target.href, {
+              brokerUrl: `ws://127.0.0.1:${broker.port}`,
+              xferDir,
+            });
+            const authorisation = `auto-link pre-authorised for ${target.origin} (write ops stay off)`;
+            ctx.ui.notify(
+              (result.injected
+                ? `🖼️ Picker injected — ${target.href}\n`
+                : `⚠️ Chrome is open but the picker did not report in — ${target.href}\n`) +
+                `   chrome pid ${result.pid} · CDP port ${result.cdpPort}\n` +
+                `   profile ${result.profileDir}\n` +
+                `   ${authorisation}`,
+              result.injected ? "info" : "error",
+            );
+          } catch (err) {
+            ctx.ui.notify(`❌ ${err instanceof Error ? err.message : String(err)}`, "error");
+          }
+          return;
+        }
+
+        ctx.ui.notify(usage, "error");
         return;
       }
 

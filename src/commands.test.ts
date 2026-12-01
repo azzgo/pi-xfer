@@ -87,6 +87,7 @@ function harness(options: {
   mesh?: any;
   sshLink?: import("./commands.ts").SshLinkOperations;
   sessionViewer?: import("./commands.ts").SessionViewerOperations;
+  viewPicker?: import("./commands.ts").ViewPickerOperations;
   sessionFile?: string;
 } = {}): {
   description: string | undefined;
@@ -122,6 +123,7 @@ function harness(options: {
     mesh: options.mesh,
     sshLink: options.sshLink,
     sessionViewer: options.sessionViewer,
+    viewPicker: options.viewPicker,
   });
   assert.ok(def, "registerCommand was not captured");
   const ctx = {
@@ -961,11 +963,11 @@ function stubSessionViewer(options: {
   return { ops, calls };
 }
 
-describe("xfer command: /xfer session-view", () => {
+describe("xfer command: /xfer view session", () => {
   it("refuses when the session has no file on disk", async () => {
     const viewer = stubSessionViewer();
     const h = harness({ sessionViewer: viewer.ops });
-    await h.handler("session-view");
+    await h.handler("view session");
     assert.deepEqual(viewer.calls, []);
     assert.equal(h.notifications[0]?.type, "error");
     assert.match(h.notifications[0]!.message, /no active session file/);
@@ -976,7 +978,7 @@ describe("xfer command: /xfer session-view", () => {
     fs.writeFileSync(sessionFile, "");
     const viewer = stubSessionViewer({ outputPath: "/tmp/generated.html" });
     const h = harness({ sessionViewer: viewer.ops, sessionFile });
-    await h.handler("session-view");
+    await h.handler("view session");
     assert.deepEqual(viewer.calls, [
       "sweep",
       "temp",
@@ -992,7 +994,7 @@ describe("xfer command: /xfer session-view", () => {
     fs.writeFileSync(sessionFile, "");
     const viewer = stubSessionViewer({ sweepError: new Error("tmpdir unreadable") });
     const h = harness({ sessionViewer: viewer.ops, sessionFile });
-    await h.handler("session-view");
+    await h.handler("view session");
     assert.ok(viewer.calls.some((call) => call.startsWith("open:")));
     assert.equal(h.notifications[0]?.type, "info");
   });
@@ -1002,9 +1004,120 @@ describe("xfer command: /xfer session-view", () => {
     fs.writeFileSync(sessionFile, "");
     const viewer = stubSessionViewer({ generateError: new Error("render exploded") });
     const h = harness({ sessionViewer: viewer.ops, sessionFile });
-    await h.handler("session-view");
+    await h.handler("view session");
     assert.ok(!viewer.calls.some((call) => call.startsWith("open:")));
     assert.equal(h.notifications[0]?.type, "error");
     assert.match(h.notifications[0]!.message, /render exploded/);
+  });
+});
+
+/** `/xfer view picker` stub — records what the command handed the browser tier. */
+function stubViewPicker(options: { injected?: boolean; error?: Error } = {}): {
+  ops: import("./commands.ts").ViewPickerOperations;
+  calls: Array<{ url: string; options?: { brokerUrl?: string; xferDir?: string } }>;
+} {
+  const calls: Array<{ url: string; options?: { brokerUrl?: string; xferDir?: string } }> = [];
+  return {
+    calls,
+    ops: {
+      launchWithPicker: async (url, launchOptions) => {
+        calls.push({ url, options: launchOptions });
+        if (options.error) throw options.error;
+        return {
+          pid: 4242,
+          cdpPort: 51_234,
+          wsEndpoint: "ws://127.0.0.1:51234/devtools/browser/BROWSER-1",
+          profileDir: "/tmp/xfer-cdp-profile",
+          targetId: "TARGET-1",
+          injected: options.injected ?? true,
+        };
+      },
+    },
+  };
+}
+
+describe("xfer command: /xfer view picker", () => {
+  it("launches with the broker's port and reports pid/port/profile", async () => {
+    const picker = stubViewPicker();
+    const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
+    await h.handler("view picker https://example.test/app");
+    assert.deepEqual(picker.calls, [
+      { url: "https://example.test/app", options: { brokerUrl: "ws://127.0.0.1:4719", xferDir: tmpDir } },
+    ]);
+    assert.equal(h.notifications[0]?.type, "info");
+    assert.match(h.notifications[0]!.message, /Picker injected/);
+    assert.match(h.notifications[0]!.message, /chrome pid 4242/);
+    assert.match(h.notifications[0]!.message, /CDP port 51234/);
+    assert.match(h.notifications[0]!.message, /auto-link pre-authorised for https:\/\/example\.test/);
+  });
+
+  it("warns when Chrome opened but the injection never reported in", async () => {
+    const picker = stubViewPicker({ injected: false });
+    const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
+    await h.handler("view picker http://localhost:3000/");
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /did not report in/);
+  });
+
+  it("refuses to launch without a running broker", async () => {
+    const picker = stubViewPicker();
+    const h = harness({
+      viewPicker: picker.ops,
+      brokerManager: stubBrokerManager({ probe: async () => null }),
+    });
+    await h.handler("view picker https://example.test/");
+    assert.deepEqual(picker.calls, []);
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /broker is not running/);
+    assert.match(h.notifications[0]!.message, /\/xfer broker start/);
+  });
+
+  it("validates the URL before touching the browser or the broker", async () => {
+    const picker = stubViewPicker();
+    const broker = stubBrokerManager();
+    const h = harness({ viewPicker: picker.ops, brokerManager: broker });
+
+    await h.handler("view picker");
+    assert.match(h.notifications[0]!.message, /Usage: \/xfer view picker <url>/);
+
+    await h.handler("view picker not a url");
+    assert.match(h.notifications[0]!.message, /Usage: \/xfer view picker <url>/);
+
+    h.notifications.length = 0;
+    await h.handler("view picker file:///etc/passwd");
+    assert.match(h.notifications[0]!.message, /http\(s\) only, got file:/);
+
+    h.notifications.length = 0;
+    await h.handler("view picker ftp://example.test/");
+    assert.match(h.notifications[0]!.message, /http\(s\) only, got ftp:/);
+
+    assert.deepEqual(picker.calls, []);
+    assert.ok(!broker.calls.includes("probe"), "validation must precede the broker probe");
+  });
+
+  it("surfaces a launch failure as an error notification", async () => {
+    const picker = stubViewPicker({ error: new Error("No Chrome/Chromium binary found") });
+    const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
+    await h.handler("view picker https://example.test/");
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /No Chrome\/Chromium binary found/);
+  });
+
+  it("completes the view group and rejects unknown view subcommands", async () => {
+    const h = harness({ viewPicker: stubViewPicker().ops });
+    assert.deepEqual((h.completions("view ") ?? []).map((i) => i.value), ["view session", "view picker"]);
+    assert.deepEqual((h.completions("view p") ?? []).map((i) => i.value), ["view picker"]);
+    assert.equal((h.completions("view") ?? [])[0]?.value, "view");
+
+    await h.handler("view nope");
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /Usage: \/xfer view session/);
+  });
+
+  it("prints the view help when no subcommand is given", async () => {
+    const h = harness({ viewPicker: stubViewPicker().ops });
+    await h.handler("view");
+    assert.equal(h.notifications[0]?.type, "info");
+    assert.match(h.notifications[0]!.message, /view picker <url>/);
   });
 });

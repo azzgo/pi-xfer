@@ -144,7 +144,7 @@ _Avoid_: source info, metadata, context
 ## Session Snapshot Viewer
 
 **Session snapshot**:
-An offline single-file HTML rendering of one session's jsonl as of generation time — the open-time message set, frozen; no live tail, no re-read of the file. Generated per invocation into the temp dir (`/xfer session-view`) or an explicit path (CLI `-o`); a temp snapshot is disposable, never referenced again after generation. Generation-time state only: branching rows exist in the file and are rendered, but nothing later than generation time appears.
+An offline single-file HTML rendering of one session's jsonl as of generation time — the open-time message set, frozen; no live tail, no re-read of the file. Generated per invocation into the temp dir (`/xfer view session`) or an explicit path (CLI `-o`); a temp snapshot is disposable, never referenced again after generation. Generation-time state only: branching rows exist in the file and are rendered, but nothing later than generation time appears.
 _Avoid_: session export, archive, replay (replay is the web-picker's forbidden word), live view
 
 **Active path**:

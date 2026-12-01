@@ -50,7 +50,7 @@ describe("overlayScript", () => {
     const out = script();
     const head = /var panel = document\.createElement\('div'\);[\s\S]*?<div id="xfs-plist">/.exec(out);
     assert.ok(head, "panel markup should be built inline");
-    const header = /<div class="xfs-ph">([\s\S]*?)<div id="xfs-plist">/.exec(out);
+    const header = /<div class="xfs-ph" id="xfs-phead">([\s\S]*?)<div id="xfs-plist">/.exec(out);
     assert.ok(header, "panel header should exist");
     assert.ok(header[1]!.includes("<b>session picks</b>"));
     assert.ok(header[1]!.includes('id="xfs-pcount"'));

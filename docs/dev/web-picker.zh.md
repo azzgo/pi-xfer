@@ -164,6 +164,33 @@ Tampermonkey 菜单里，标签跟随当前状态——手边没有指针时 `�
 > 脚本只与 `127.0.0.1` 通信（`@connect` 头）。在你显式连接 broker 并点击发送之前，什么都
 > 不会被发出去。
 
+## CDP 注入（不需要 Tampermonkey）
+
+`/xfer view picker <url>` 启动你自己的 Chrome，并通过 DevTools Protocol 把**同一份**
+已提交的用户脚本注入进去——适合那些你根本不想交给用户脚本管理器接管的页面：
+
+```bash
+/xfer view picker https://example.com/app
+```
+
+- **浏览器二进制** — 先看 `XFER_CHROME`，然后是各平台默认位置（Linux 上是
+  `google-chrome-stable` / `google-chrome` / `chromium` / `chromium-browser`，
+  macOS 上是 app 包内的可执行文件，Windows 上是 Program Files / LocalAppData 下的路径）。
+  一个都找不到时，报错会列出探测过的每一个位置。
+- **Profile** — 专用的持久 `<xfer dir>/cdp-profile`，页面的登录状态跨次保留。调试端口是
+  临时的（`--remote-debugging-port=0`），真实端口从 `<profile>/DevToolsActivePort`
+  读回并写进提示。
+- **注入** — 一层 GM shim 顶替 Tampermonkey（`GM_getValue` / `GM_setValue` 落在
+  `localStorage` 的 `xfer.gm.*` 下，另加 `GM_addStyle`、`GM_setClipboard`、把菜单命令
+  收集进一个数组、以及 `unsafeWindow`），随后是剥掉 `// ==UserScript==` 头的用户脚本正文，
+  它在该标签页的每次导航时运行，末尾写入 `window.__xferPickerInjected = true`——命令就是
+  等这个标志才报告成功。
+- **授权** — 只为被启动的那个 origin 预置 auto-link（`wp.autoLink.<origin>`）；write ops
+  保持**关闭**，因为一行命令不能替你对「agent 在你的页面上点来点去」表示同意。需要时在
+  picker 设置里勾上「允许 agent 操作本页」。
+- **Broker** — 必须已经 `/xfer broker start`，否则命令直接拒绝；同时用这个 broker 的实际
+  端口写入 `wp.brokerUrl`，所以端口回退到临时值也照样能连。
+
 ## 启动 broker
 
 ```bash
