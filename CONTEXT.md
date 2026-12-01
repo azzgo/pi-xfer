@@ -139,3 +139,30 @@ _Avoid_: pending pick, staged pick, draft
 **Provenance**:
 The origin facts a Staged marker carries: tabId + origin + url + title + capture time. The Bag's UI groups by page (url+title); page-tool routes per-marker follow-ups by tabId. tabId is page-lifetime (sessionStorage), so Provenance names the tab that captured the marker, not a live session.
 _Avoid_: source info, metadata, context
+
+
+## Session Snapshot Viewer
+
+**Session snapshot**:
+An offline single-file HTML rendering of one session's jsonl as of generation time — the open-time message set, frozen; no live tail, no re-read of the file. Generated per invocation into the temp dir (`/xfer session-view`) or an explicit path (CLI `-o`); a temp snapshot is disposable, never referenced again after generation. Generation-time state only: branching rows exist in the file and are rendered, but nothing later than generation time appears.
+_Avoid_: session export, archive, replay (replay is the web-picker's forbidden word), live view
+
+**Active path**:
+The leaf-to-root chain through the session's message tree — what pi displayed when the snapshot was made, and the default view. Sibling branches exist in the file and are reachable via the fork marker, never inline.
+_Avoid_: main line, current branch, trunk
+
+**Fork marker**:
+The rendered signal on a message whose parent has more than one child — sibling versions live behind it, each independently pickable. Coordinate-level: no path information anywhere; a Pick coordinate resolves by message id across the whole file.
+_Avoid_: branch badge, edit history, version list
+
+**Pick coordinate**:
+What a session-snapshot pick carries instead of DOM selectors: `{sessionId, msgId, excerpt}` — content coordinates into the jsonl tree. Resolves by message id anywhere in the file, branch or not; unresolvable when the receiver lacks the session file, and the excerpt is the fallback that keeps the handoff runnable. A read-side twin of the web picker's Pick, not a reuse of its shape.
+_Avoid_: selector, xpath, anchor (pi's own word for file edits), reference
+
+**History axis**:
+Which session a snapshot's content came from. Independent of the **Delivery axis** — which local peer receives the pointing handoff — by design: snapshot X may be sent to X (continue), Y (new session), or Z (code session). Nothing binds the two axes; the broker's local-peer delivery is the only transport, Mesh excluded.
+_Avoid_: source session, target binding, reply-to
+
+**Delivery axis**:
+Which local named peer a snapshot's handoff goes to, chosen from the broker's discovery scan exactly as the web picker does. Carries no session binding — the History axis already names the session in the Pick coordinates.
+_Avoid_: target session, return address, destination binding

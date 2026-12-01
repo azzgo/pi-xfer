@@ -1,0 +1,49 @@
+# Session viewer — validated rendering base (from prototype)
+
+> 中文版 · 英文原文：[session-viewer.md](session-viewer.md)
+
+原型分支：`prototype/session-viewer`（commit 3066ec5）。已在真实浏览器中用一个
+620 条消息、含 mermaid 图和工具块的会话验证。
+
+## 结论
+
+渲染基座 = **直接 import pi 的 `export-html` 模块**并传入 `themeName` ——
+而不是 `pi --export` CLI。
+
+```
+import { exportFromFile } from "<pi>/dist/core/export-html/index.js";
+await exportFromFile(sessionJsonl, { outputPath, themeName: "light" });
+// then string-inject two patches before </head> / </body>
+```
+
+为什么不用 CLI：`pi --theme <light.json> --export` 并没有把主题接进
+`exportFromFile`（`dist/main.js:566` 只传了输入/输出路径），所以 CLI 的输出
+永远是硬编码暗色。在 1.7.0 上确认，值得上报上游。自写渲染器的变体
+（pi-web 气泡 / agentsview 复刻）也原型过并否决：pi 的模板自带树导航、
+fork/leaf 深链、thinking 折叠、工具块、hljs、marked —— 我们的注入面严格更小。
+
+## 注入层（我们唯一新增的东西）
+
+1. **主题** — `themeName`（任何 pi 主题，含用户自定义主题）经
+   `generateThemeVars` 注入模板的 `{{THEME_VARS}}`；不需要手维护 token 映射表。
+   原型里只剩 3 行微调：`--toolPendingBg/--toolSuccessBg/--toolErrorBg`。
+2. **Mermaid** — `mermaid@11` ESM，轮询扫描 `pre code[class*="mermaid"]`，
+   渲染成 SVG 并替换 `<pre>`；失败以红字显示，不吞错。
+3. **Picker overlay** — web-picker 式可拖动 FAB（显示 pick 数量）+ 可展开
+   面板：pick ON/OFF、按消息 pick（选区文本作摘录）、note 输入、发送。
+   产出 `{sessionId, msgId, excerpt}` 的 Pick coordinate
+   （见 CONTEXT.md "Session Snapshot Viewer"）。
+
+## 稳定性风险（需要 adapter）
+
+`exportFromFile` 位于 pi 的 `dist/` 下 —— 不是文档化 API。实现必须把
+import 隔离在一个 adapter 后面：
+
+- 解析 pi 安装路径（从 `import.meta` / pi 自身路径推导）
+- 探测 `exportFromFile`；不存在或签名变化时，降级到 `pi --export` CLI
+  **外加** 暗→亮 token 映射表（原型删掉的那张表可从原型分支找回）
+
+## 承接自设计轮的非目标
+
+Mesh 投递、活会话 tail、page-tool 取证、目标会话绑定 ——
+见会话历史中的设计轮决策表；术语见 CONTEXT.md（"Session Snapshot Viewer"）。
