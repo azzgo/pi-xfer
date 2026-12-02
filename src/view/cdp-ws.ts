@@ -1,17 +1,3 @@
-/**
- * cdp-ws.ts — the CLIENT half of the repo's hand-rolled RFC 6455 subset, used
- * to talk to Chrome's DevTools endpoint (`/xfer view picker`).
- *
- * `src/broker/ws-server.ts` is the server half (unmasked server frames, masked
- * client frames); this file adds the client side plus the CDP request/response
- * bookkeeping that `Page.addScriptToEvaluateOnNewDocument` needs. No `ws` npm
- * package — the repo carries no runtime dependencies.
- *
- * Scope, matching the server: ws:// only (CDP is loopback by definition), text
- * frames, a pong reply to every server ping, no fragmentation, no extensions.
- * The shared decoder refuses payloads above MAX_FRAME_BYTES, so the same budget
- * the broker applies also bounds what a CDP reply may carry.
- */
 import * as crypto from "node:crypto";
 import * as net from "node:net";
 import {
@@ -23,16 +9,13 @@ import {
   OPCODE_TEXT,
 } from "../broker/ws-server.ts";
 
-/** Per-request deadline; a CDP call that never answers must not hang pi. */
 export const CDP_REQUEST_TIMEOUT_MS = 15_000;
 
-/** What the injection pipeline needs from a CDP peer. */
 export interface CdpClient {
   request(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown>;
   close(): void;
 }
 
-/** Build one client→server frame: FIN set, mask bit set, 4-byte mask key. */
 export function encodeClientFrame(opcode: number, payload: Buffer, maskKey: Buffer): Buffer {
   const first = 0x80 | opcode;
   let header: Buffer;
@@ -56,7 +39,7 @@ export function encodeClientFrame(opcode: number, payload: Buffer, maskKey: Buff
 }
 
 export interface CdpConnectOptions {
-  /** Socket factory seam so tests never open a real connection. */
+  
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
   connect?: (host: string, port: number) => net.Socket;
@@ -69,7 +52,6 @@ interface PendingRequest {
   reject: (error: Error) => void;
 }
 
-/** Split the HTTP upgrade response from any frame bytes that followed it. */
 function splitHandshake(raw: Buffer): { head: string; rest: Buffer } {
   const marker = Buffer.from("\r\n\r\n");
   const index = raw.indexOf(marker);
@@ -144,7 +126,7 @@ class CdpSocket implements CdpClient {
     }
   }
 
-  /** Pop one complete frame, or undefined while the buffer is still short. */
+  
   private takeFrame(): { opcode: number; payload: Buffer } | undefined {
     const buf = this.buffer;
     if (buf.length < 2) return undefined;
@@ -217,10 +199,6 @@ class CdpSocket implements CdpClient {
   }
 }
 
-/**
- * Open a CDP websocket. `endpoint` is the `webSocketDebuggerUrl` shape Chrome
- * writes into `DevToolsActivePort` — `ws://127.0.0.1:<port>/devtools/browser/<id>`.
- */
 export async function connectCdp(endpoint: string, options: CdpConnectOptions = {}): Promise<CdpClient> {
   const parsed = new URL(endpoint);
   if (parsed.protocol !== "ws:") throw new Error(`CDP endpoint must be ws://, got ${parsed.protocol}`);

@@ -1012,24 +1012,38 @@ describe("xfer command: /xfer view session", () => {
 });
 
 /** `/xfer view picker` stub — records what the command handed the browser tier. */
-function stubViewPicker(options: { injected?: boolean; error?: Error } = {}): {
+function stubViewPicker(
+  options: {
+    injected?: boolean;
+    error?: Error;
+    endpointError?: Error;
+    endpoint?: string;
+  } = {},
+): {
   ops: import("./commands.ts").ViewPickerOperations;
-  calls: Array<{ url: string; options?: { brokerUrl?: string; xferDir?: string } }>;
+  endpointCalls: Array<{ mcpConfigPath?: string }>;
+  injectCalls: Array<import("./view/cdp-browser.ts").ConnectAndInjectOptions>;
 } {
-  const calls: Array<{ url: string; options?: { brokerUrl?: string; xferDir?: string } }> = [];
+  const endpointCalls: Array<{ mcpConfigPath?: string }> = [];
+  const injectCalls: Array<import("./view/cdp-browser.ts").ConnectAndInjectOptions> = [];
   return {
-    calls,
+    endpointCalls,
+    injectCalls,
     ops: {
-      launchWithPicker: async (url, launchOptions) => {
-        calls.push({ url, options: launchOptions });
+      resolveEndpoint: (resolveOptions = {}) => {
+        endpointCalls.push(resolveOptions);
+        if (options.endpointError) throw options.endpointError;
+        const endpoint = options.endpoint ?? "http://127.0.0.1:9222";
+        return { endpoint, source: "mcp-config", serverName: "chrome-devtools", configPath: "/repo/.pi/mcp.json" };
+      },
+      connectAndInject: async (injectOptions) => {
+        injectCalls.push(injectOptions);
         if (options.error) throw options.error;
         return {
-          pid: 4242,
-          cdpPort: 51_234,
-          wsEndpoint: "ws://127.0.0.1:51234/devtools/browser/BROWSER-1",
-          profileDir: "/tmp/xfer-cdp-profile",
-          targetId: "TARGET-1",
           injected: options.injected ?? true,
+          targetId: "TAB-1",
+          wsEndpoint: "ws://127.0.0.1:9222/devtools/page/TAB-1",
+          cdpHttpEndpoint: injectOptions.cdpHttpEndpoint,
         };
       },
     },
@@ -1037,21 +1051,56 @@ function stubViewPicker(options: { injected?: boolean; error?: Error } = {}): {
 }
 
 describe("xfer command: /xfer view picker", () => {
-  it("launches with the broker's port and reports pid/port/profile", async () => {
+  it("resolves the MCP browser, then injects with the broker's port", async () => {
     const picker = stubViewPicker();
     const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
     await h.handler("view picker https://example.test/app");
-    assert.deepEqual(picker.calls, [
-      { url: "https://example.test/app", options: { brokerUrl: "ws://127.0.0.1:4719", xferDir: tmpDir } },
+    assert.deepEqual(picker.endpointCalls, [{}]);
+    assert.deepEqual(picker.injectCalls, [
+      {
+        cdpHttpEndpoint: "http://127.0.0.1:9222",
+        url: "https://example.test/app",
+        brokerUrl: "ws://127.0.0.1:4719",
+      },
     ]);
     assert.equal(h.notifications[0]?.type, "info");
     assert.match(h.notifications[0]!.message, /Picker injected/);
-    assert.match(h.notifications[0]!.message, /chrome pid 4242/);
-    assert.match(h.notifications[0]!.message, /CDP port 51234/);
+    assert.match(h.notifications[0]!.message, /browser http:\/\/127\.0\.0\.1:9222/);
+    assert.match(h.notifications[0]!.message, /tab TAB-1/);
     assert.match(h.notifications[0]!.message, /auto-link pre-authorised for https:\/\/example\.test/);
   });
 
-  it("warns when Chrome opened but the injection never reported in", async () => {
+  it("accepts --mcp-config in both spellings and passes the path through", async () => {
+    const picker = stubViewPicker();
+    const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
+
+    await h.handler("view picker https://example.test/ --mcp-config ./custom/mcp.json");
+    assert.deepEqual(picker.endpointCalls.at(-1), { mcpConfigPath: "./custom/mcp.json" });
+
+    await h.handler("view picker https://example.test/ --mcp-config=./other.json");
+    assert.deepEqual(picker.endpointCalls.at(-1), { mcpConfigPath: "./other.json" });
+  });
+
+  it("rejects a malformed picker option list", async () => {
+    const picker = stubViewPicker();
+    const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
+
+    await h.handler("view picker https://example.test/ --mcp-config");
+    assert.match(h.notifications[0]!.message, /--mcp-config needs a path/);
+
+    h.notifications.length = 0;
+    await h.handler("view picker https://example.test/ --bogus");
+    assert.match(h.notifications[0]!.message, /unknown option --bogus/);
+
+    h.notifications.length = 0;
+    await h.handler("view picker https://example.test/ https://example.test/other");
+    assert.match(h.notifications[0]!.message, /give exactly one URL/);
+
+    assert.deepEqual(picker.endpointCalls, []);
+    assert.deepEqual(picker.injectCalls, []);
+  });
+
+  it("warns when the tab opened but the injection never reported in", async () => {
     const picker = stubViewPicker({ injected: false });
     const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
     await h.handler("view picker http://localhost:3000/");
@@ -1059,20 +1108,38 @@ describe("xfer command: /xfer view picker", () => {
     assert.match(h.notifications[0]!.message, /did not report in/);
   });
 
-  it("refuses to launch without a running broker", async () => {
+  it("refuses when the chrome-devtools MCP browser cannot be located", async () => {
+    const picker = stubViewPicker({
+      endpointError: new Error(
+        "chrome-devtools MCP not configured with a --browser-url this command can use — either add " +
+          "--browser-url to the server args in .pi/mcp.json or set XFER_CDP_ENDPOINT, then retry; " +
+          "also make sure the MCP server is running (it owns the browser).",
+      ),
+    });
+    const broker = stubBrokerManager();
+    const h = harness({ viewPicker: picker.ops, brokerManager: broker });
+    await h.handler("view picker https://example.test/");
+    assert.deepEqual(picker.injectCalls, []);
+    assert.equal(h.notifications[0]?.type, "error");
+    assert.match(h.notifications[0]!.message, /chrome-devtools MCP not configured with a --browser-url/);
+    assert.match(h.notifications[0]!.message, /XFER_CDP_ENDPOINT/);
+    assert.ok(!broker.calls.includes("probe"), "the endpoint must be resolved before the broker probe");
+  });
+
+  it("refuses to inject without a running broker", async () => {
     const picker = stubViewPicker();
     const h = harness({
       viewPicker: picker.ops,
       brokerManager: stubBrokerManager({ probe: async () => null }),
     });
     await h.handler("view picker https://example.test/");
-    assert.deepEqual(picker.calls, []);
+    assert.deepEqual(picker.injectCalls, []);
     assert.equal(h.notifications[0]?.type, "error");
     assert.match(h.notifications[0]!.message, /broker is not running/);
     assert.match(h.notifications[0]!.message, /\/xfer broker start/);
   });
 
-  it("validates the URL before touching the browser or the broker", async () => {
+  it("validates the URL before touching the endpoint or the broker", async () => {
     const picker = stubViewPicker();
     const broker = stubBrokerManager();
     const h = harness({ viewPicker: picker.ops, brokerManager: broker });
@@ -1091,16 +1158,17 @@ describe("xfer command: /xfer view picker", () => {
     await h.handler("view picker ftp://example.test/");
     assert.match(h.notifications[0]!.message, /http\(s\) only, got ftp:/);
 
-    assert.deepEqual(picker.calls, []);
+    assert.deepEqual(picker.endpointCalls, []);
+    assert.deepEqual(picker.injectCalls, []);
     assert.ok(!broker.calls.includes("probe"), "validation must precede the broker probe");
   });
 
-  it("surfaces a launch failure as an error notification", async () => {
-    const picker = stubViewPicker({ error: new Error("No Chrome/Chromium binary found") });
+  it("surfaces an injection failure as an error notification", async () => {
+    const picker = stubViewPicker({ error: new Error("No CDP endpoint answered at http://127.0.0.1:9222/json/version") });
     const h = harness({ viewPicker: picker.ops, brokerManager: stubBrokerManager() });
     await h.handler("view picker https://example.test/");
     assert.equal(h.notifications[0]?.type, "error");
-    assert.match(h.notifications[0]!.message, /No Chrome\/Chromium binary found/);
+    assert.match(h.notifications[0]!.message, /No CDP endpoint answered/);
   });
 
   it("completes the view group and rejects unknown view subcommands", async () => {

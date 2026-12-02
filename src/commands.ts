@@ -18,7 +18,8 @@ import { loadMeshConfig, resolveMeshConfig } from "./mesh/mesh-config.ts";
 import { generateSnapshot } from "./session-viewer/generate.ts";
 import { openInBrowser } from "./session-viewer/open.ts";
 import { sweepOldSnapshots, tempSnapshotPath } from "./session-viewer/temp.ts";
-import { launchWithPicker, type CdpLaunchResult } from "./view/cdp-browser.ts";
+import { connectAndInject, type ConnectAndInjectOptions, type ConnectAndInjectResult } from "./view/cdp-browser.ts";
+import { resolveMcpBrowserEndpoint, type ResolvedBrowserEndpoint } from "./view/mcp-config.ts";
 import { XFER_DIR } from "./core/constants.ts";
 import { endpointForName, listPeers, peerDescription } from "./core/utils.ts";
 import { linkStatus, listLinks, listOwnLinks, planSshUp, probeRemote, sshDown, sshUp, type LinkInfo, type SshLinkOptions, type SshUpPlan, type SshUpResult } from "./link/ssh-link.ts";
@@ -56,7 +57,10 @@ export interface XferCommandOptions {
 
 /** What `/xfer view picker` needs from the CDP browser tier. */
 export interface ViewPickerOperations {
-  launchWithPicker(url: string, options?: { brokerUrl?: string; xferDir?: string }): Promise<CdpLaunchResult>;
+  /** Find the CDP endpoint of the browser the chrome-devtools MCP server owns. */
+  resolveEndpoint(options?: { mcpConfigPath?: string }): ResolvedBrowserEndpoint;
+  /** Inject the committed picker into a tab of that browser. */
+  connectAndInject(options: ConnectAndInjectOptions): Promise<ConnectAndInjectResult>;
 }
 
 /** What `/xfer view session` needs from the session-viewer tier. */
@@ -148,7 +152,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
     tempSnapshotPath,
     sweepOldSnapshots,
   };
-  const viewPicker: ViewPickerOperations = options.viewPicker ?? { launchWithPicker };
+  const viewPicker: ViewPickerOperations = options.viewPicker ?? { resolveEndpoint: resolveMcpBrowserEndpoint, connectAndInject };
 
   pi.registerCommand("xfer", {
     description:
@@ -163,7 +167,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
       "  /xfer admin [stop]       — local web console (idempotent start + open URL)\n" +
       "  /xfer doctor             — self-check the install (sockets / peers / broker / admin / mesh)\n" +
       "  /xfer view session       — render this session to a snapshot page and open it\n" +
-      "  /xfer view picker <url>  — launch Chrome with the web-picker injected over CDP (no Tampermonkey)",
+      "  /xfer view picker <url>  — inject the web-picker into the MCP browser tab over CDP",
 
     getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
       // `/xfer board <TAB>` completes board subcommands, then card ids.
@@ -294,7 +298,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         const subPrefix = prefix.slice("view ".length).replace(/^\s+/, "");
         const items: AutocompleteItem[] = [
           { value: "view session", label: "session", description: "Render this session to a snapshot page and open it in the browser" },
-          { value: "view picker", label: "picker", description: "Launch Chrome with the web-picker injected over CDP (no Tampermonkey): /xfer view picker <url>" },
+          { value: "view picker", label: "picker", description: "Inject the web-picker into the chrome-devtools MCP browser tab over CDP: /xfer view picker <url>" },
         ].filter(i => i.label.startsWith(subPrefix));
         return items.length > 0 ? items : null;
       }
@@ -343,7 +347,7 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
           "   /xfer doctor             — self-check the install and print fix hints\n" +
           "   /xfer view               — open this session or a live page in a browser\n" +
           "     · view session          — render this session to a snapshot page and open it\n" +
-          "     · view picker <url>     — launch Chrome with the web-picker injected over CDP\n" +
+          "     · view picker <url>     — inject the web-picker into the MCP browser tab over CDP\n" +
 
           "\n" +
           "💡 One-way, no wait. Declare the kind — a task comes back, a notification stays silent.",
@@ -1037,8 +1041,9 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         const sub = parts[1];
         const usage =
           "Usage: /xfer view session         — render this session to a snapshot page and open it\n" +
-          "       /xfer view picker <url>    — launch Chrome with the web-picker injected over CDP\n" +
-          "                                    (no Tampermonkey; needs /xfer broker start)";
+          "       /xfer view picker <url> [--mcp-config <path>]\n" +
+          "                                    — inject the web-picker into the chrome-devtools MCP\n" +
+          "                                      browser tab over CDP (needs /xfer broker start)";
         if (!sub || sub === "help") {
           ctx.ui.notify(usage, "info");
           return;
@@ -1067,10 +1072,36 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
         }
 
         if (sub === "picker") {
-          const rawUrl = parts[2];
-          if (!rawUrl || parts.length > 3) {
+          const pickerArgs = parts.slice(2);
+          let rawUrl: string | undefined;
+          let mcpConfigOverride: string | undefined;
+          let flagError: string | undefined;
+          for (let i = 0; i < pickerArgs.length; i++) {
+            const arg = pickerArgs[i]!;
+            if (arg === "--mcp-config") {
+              const value = pickerArgs[i + 1];
+              if (value === undefined || value.startsWith("--")) flagError = "--mcp-config needs a path";
+              else mcpConfigOverride = value;
+              i++;
+              continue;
+            }
+            if (arg.startsWith("--mcp-config=")) {
+              mcpConfigOverride = arg.slice("--mcp-config=".length);
+              if (mcpConfigOverride === "") flagError = "--mcp-config needs a path";
+              continue;
+            }
+            if (arg.startsWith("--")) {
+              flagError = `unknown option ${arg}`;
+              continue;
+            }
+            if (rawUrl !== undefined) flagError = "give exactly one URL";
+            else rawUrl = arg;
+          }
+          if (!rawUrl || flagError !== undefined) {
             ctx.ui.notify(
-              "Usage: /xfer view picker <url> — one http(s) URL; the browser opens with the web-picker already injected",
+              "Usage: /xfer view picker <url> [--mcp-config <path>] — one http(s) URL; the picker is injected " +
+                "into the chrome-devtools MCP browser" +
+                (flagError ? `\n   ${flagError}` : ""),
               "error",
             );
             return;
@@ -1086,6 +1117,15 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
             ctx.ui.notify(`❌ /xfer view picker takes http(s) only, got ${target.protocol}`, "error");
             return;
           }
+          let browserEndpoint: ResolvedBrowserEndpoint;
+          try {
+            browserEndpoint = viewPicker.resolveEndpoint(
+              mcpConfigOverride === undefined ? {} : { mcpConfigPath: mcpConfigOverride },
+            );
+          } catch (err) {
+            ctx.ui.notify(`❌ ${err instanceof Error ? err.message : String(err)}`, "error");
+            return;
+          }
           const broker = await brokerManager.probe();
           if (!broker) {
             ctx.ui.notify(
@@ -1096,17 +1136,17 @@ export function registerXferCommand(pi: ExtensionAPI, controller: XferController
             return;
           }
           try {
-            const result = await viewPicker.launchWithPicker(target.href, {
+            const result = await viewPicker.connectAndInject({
+              cdpHttpEndpoint: browserEndpoint.endpoint,
+              url: target.href,
               brokerUrl: `ws://127.0.0.1:${broker.port}`,
-              xferDir,
             });
             const authorisation = `auto-link pre-authorised for ${target.origin} (write ops stay off)`;
             ctx.ui.notify(
               (result.injected
                 ? `🖼️ Picker injected — ${target.href}\n`
-                : `⚠️ Chrome is open but the picker did not report in — ${target.href}\n`) +
-                `   chrome pid ${result.pid} · CDP port ${result.cdpPort}\n` +
-                `   profile ${result.profileDir}\n` +
+                : `⚠️ The tab is open but the picker did not report in — ${target.href}\n`) +
+                `   browser ${result.cdpHttpEndpoint} · tab ${result.targetId || "(unknown)"}\n` +
                 `   ${authorisation}`,
               result.injected ? "info" : "error",
             );

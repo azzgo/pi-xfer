@@ -1,28 +1,30 @@
 /**
- * cdp-browser.test.ts — binary discovery, DevToolsActivePort parsing, shim
- * generation and the launch pipeline, all with injected seams. No Chrome is
- * spawned, no socket is opened, and nothing here touches `~/.pi/xfer`: every
- * path is a mkdtemp profile under the OS tmpdir.
+ * cdp-browser.test.ts — the injection pipeline against an ALREADY-RUNNING
+ * browser. A loopback HTTP server answers the CDP JSON endpoints and the repo's
+ * own WS server half answers the tab session; nothing is launched, no real
+ * browser is touched, and no test leaves 127.0.0.1.
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { once } from "node:events";
+import * as http from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { after, before, describe, it } from "node:test";
+import { after, afterEach, before, describe, it } from "node:test";
+import { attachWsServer } from "../broker/ws-server.ts";
 import {
   buildGmShim,
   buildInjectionSource,
-  chromeCandidates,
-  injectPicker,
-  launchWithPicker,
+  connectAndInject,
+  findOrCreateTab,
+  INJECTION_FLAG,
+  normalizeCdpEndpoint,
   readPickerSource,
-  resolveChromeBinary,
   stripUserScriptHeader,
-  parseDevToolsActivePort,
-  type CdpLaunchResult,
-  type LaunchWithPickerOptions,
+  validateCdpEndpoint,
+  type ConnectAndInjectOptions,
 } from "./cdp-browser.ts";
-import type { CdpClient } from "./cdp-ws.ts";
 
 const HEADER = [
   "// ==UserScript==",
@@ -47,132 +49,114 @@ after(() => {
 interface RecordedCall {
   method: string;
   params: Record<string, unknown>;
-  sessionId?: string;
 }
 
-/** A CDP client that answers like a fresh Chrome with one blank page target. */
-function fakeClient(options: { injected?: boolean; pageTargets?: boolean } = {}): CdpClient & {
+interface FakeBrowserOptions {
+  /** `/json/list` entries; defaults to one page already showing the test URL. */
+  targets?: Array<{ id: string; type: string; url: string }>;
+  /** `Runtime.evaluate` result value for the injection probe. */
+  injected?: boolean;
+  /** Answer /json/new with a ready target (default) or a bare object. */
+  newTabShape?: "ready" | "bare";
+  /** HTTP shape returned by /json/version; anything but "good" is nonsense. */
+  versionShape?: "good" | "wrong";
+  /** /json/new refuses POST, like Chrome ≥ 111. */
+  newTabNeedsPut?: boolean;
+}
+
+interface FakeBrowser {
+  endpoint: string;
   calls: RecordedCall[];
-} {
+  http: Array<{ method: string; url: string }>;
+  close(): Promise<void>;
+}
+
+const liveServers: FakeBrowser[] = [];
+const upgraded: Socket[] = [];
+
+afterEach(async () => {
+  for (const socket of upgraded.splice(0)) socket.destroy();
+  for (const browser of liveServers.splice(0)) await browser.close();
+});
+
+/** A loopback stand-in for the browser the chrome-devtools MCP server owns. */
+async function startFakeBrowser(options: FakeBrowserOptions = {}): Promise<FakeBrowser> {
   const calls: RecordedCall[] = [];
-  return {
-    calls,
-    async request(method, params = {}, sessionId) {
-      calls.push({ method, params, sessionId });
-      if (method === "Target.getTargets") {
-        return {
-          targetInfos:
-            options.pageTargets === false ? [] : [{ targetId: "TARGET-1", type: "page" }],
-        };
+  const httpCalls: Array<{ method: string; url: string }> = [];
+  const wsPath = "/ws";
+  let port = 0;
+  const wsEndpoint = () => `ws://127.0.0.1:${port}${wsPath}`;
+  const targets = () => {
+    const list = options.targets ?? [{ id: "TAB-1", type: "page", url: "https://example.test/app?x=1" }];
+    return list.map((target) => ({ ...target, webSocketDebuggerUrl: wsEndpoint() }));
+  };
+
+  const server = http.createServer((request, response) => {
+    const url = request.url ?? "";
+    httpCalls.push({ method: request.method ?? "", url });
+    const send = (status: number, body: unknown) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(body));
+    };
+    if (url.startsWith("/json/version")) {
+      if (options.versionShape === "wrong") return send(200, { Browser: "Not Chrome" });
+      return send(200, { Browser: "Chrome/Test", webSocketDebuggerUrl: wsEndpoint() });
+    }
+    if (url.startsWith("/json/list")) return send(200, targets());
+    if (url.startsWith("/json/new")) {
+      if (options.newTabNeedsPut && request.method !== "PUT") return send(405, { error: "use PUT" });
+      const created = decodeURIComponent(url.slice(url.indexOf("?") + 1));
+      if (options.newTabShape === "bare") return send(200, { id: "TAB-BARE", type: "page", url: created });
+      return send(200, { id: "TAB-NEW", type: "page", url: created, webSocketDebuggerUrl: wsEndpoint() });
+    }
+    send(404, { error: "not found" });
+  });
+
+  attachWsServer(server, {
+    onConnection: () => {},
+    onMessage: (connection, message) => {
+      const frame = message as { id?: number; method?: string; params?: Record<string, unknown> };
+      if (typeof frame.id !== "number") return;
+      calls.push({ method: frame.method ?? "", params: frame.params ?? {} });
+      if (frame.method === "Runtime.evaluate") {
+        connection.send({ id: frame.id, result: { result: { value: options.injected ?? true } } });
+        return;
       }
-      if (method === "Target.createTarget") return { targetId: "TARGET-2" };
-      if (method === "Target.attachToTarget") return { sessionId: "SESSION-1" };
-      if (method === "Runtime.evaluate") return { result: { value: options.injected ?? true } };
-      return {};
+      connection.send({ id: frame.id, result: {} });
     },
-    close() {
-      calls.push({ method: "close", params: {} });
-    },
-  };
-}
+    pingIntervalMs: 60_000,
+  });
+  server.on("upgrade", (_request, socket) => {
+    upgraded.push(socket);
+  });
 
-/** A spawn that behaves like Chrome: it publishes DevToolsActivePort immediately. */
-function fakeSpawn(port = 55_555): {
-  spawn: NonNullable<LaunchWithPickerOptions["spawn"]>;
-  calls: Array<{ command: string; args: string[]; options: { detached: boolean; stdio: "ignore" } }>;
-} {
-  const calls: Array<{ command: string; args: string[]; options: { detached: boolean; stdio: "ignore" } }> = [];
-  return {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as AddressInfo).port;
+
+  const browser: FakeBrowser = {
+    endpoint: `http://127.0.0.1:${port}`,
     calls,
-    spawn: (command, args, spawnOptions) => {
-      calls.push({ command, args, options: spawnOptions });
-      const profileArg = args.find((arg) => arg.startsWith("--user-data-dir="));
-      assert.ok(profileArg, "launch must pass a dedicated --user-data-dir");
-      const dir = profileArg.slice("--user-data-dir=".length);
-      fs.writeFileSync(path.join(dir, "DevToolsActivePort"), `${port}\n/devtools/browser/BROWSER-1\n`);
-      return { pid: 4_242, once: () => {}, unref: () => {} };
+    http: httpCalls,
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
+  liveServers.push(browser);
+  return browser;
 }
 
-function launchOptions(overrides: LaunchWithPickerOptions = {}): LaunchWithPickerOptions {
+function injectOptions(browser: FakeBrowser, overrides: Partial<ConnectAndInjectOptions> = {}): ConnectAndInjectOptions {
   return {
-    executablePath: "/usr/bin/fake-chrome",
-    spawn: fakeSpawn().spawn,
-    profileDir: fs.mkdtempSync(path.join(tmpRoot, "profile-")),
+    cdpHttpEndpoint: browser.endpoint,
+    url: "https://example.test/app?x=1",
+    brokerUrl: "ws://127.0.0.1:4719",
     pickerSource: HEADER,
     sleep: async () => {},
-    connect: async () => fakeClient(),
     ...overrides,
   };
 }
-
-describe("cdp-browser: chrome binary discovery", () => {
-  it("probes XFER_CHROME first, then the platform defaults", () => {
-    assert.deepEqual(chromeCandidates("linux", { XFER_CHROME: "/opt/chrome" }), [
-      "/opt/chrome",
-      "google-chrome-stable",
-      "google-chrome",
-      "chromium",
-      "chromium-browser",
-    ]);
-    assert.ok(chromeCandidates("darwin", {}).includes("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
-    assert.ok(
-      chromeCandidates("win32", { LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local" }).some((c) =>
-        c.startsWith("C:\\Users\\a\\AppData\\Local"),
-      ),
-    );
-  });
-
-  it("trusts an explicit executablePath without probing", () => {
-    const resolved = resolveChromeBinary({
-      executablePath: "/custom/chrome",
-      existsSync: () => {
-        throw new Error("probing should not happen for an explicit path");
-      },
-    });
-    assert.equal(resolved, "/custom/chrome");
-  });
-
-  it("finds a name on PATH", () => {
-    const resolved = resolveChromeBinary({
-      platform: "linux",
-      env: { PATH: ["/usr/local/bin", "/usr/bin"].join(path.delimiter) },
-      existsSync: (target) => target === path.join("/usr/bin", "chromium"),
-    });
-    assert.equal(resolved, "chromium");
-  });
-
-  it("fails with every probed location and the env override in the message", () => {
-    assert.throws(
-      () => resolveChromeBinary({ platform: "linux", env: { PATH: "/nowhere" }, existsSync: () => false }),
-      (error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        assert.match(message, /No Chrome\/Chromium binary found/);
-        for (const name of ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"]) {
-          assert.match(message, new RegExp(name));
-        }
-        assert.match(message, /XFER_CHROME/);
-        return true;
-      },
-    );
-  });
-});
-
-describe("cdp-browser: DevToolsActivePort", () => {
-  it("reads the port from line 1 and the browser path from line 2", () => {
-    const parsed = parseDevToolsActivePort("51234\n/devtools/browser/abc-123\n");
-    assert.equal(parsed.port, 51_234);
-    assert.equal(parsed.wsPath, "/devtools/browser/abc-123");
-    assert.equal(parsed.wsEndpoint, "ws://127.0.0.1:51234/devtools/browser/abc-123");
-  });
-
-  it("rejects a half-written or non-numeric file", () => {
-    assert.throws(() => parseDevToolsActivePort(""), /Unreadable DevToolsActivePort/);
-    assert.throws(() => parseDevToolsActivePort("not-a-port\n/devtools/browser/x\n"), /Unreadable/);
-    assert.throws(() => parseDevToolsActivePort("9222\n"), /Unreadable/);
-  });
-});
 
 describe("cdp-browser: userscript header + GM shim", () => {
   it("strips the ==UserScript== block and leaves a headerless source alone", () => {
@@ -204,7 +188,7 @@ describe("cdp-browser: userscript header + GM shim", () => {
     assert.match(shim, /localStorage\.setItem\(PREFIX \+ key/);
   });
 
-  it("pre-authorises auto-link for the launched origin only", () => {
+  it("pre-authorises auto-link for the target origin only", () => {
     const shim = buildGmShim({ origin: "https://example.test", brokerUrl: "ws://127.0.0.1:4719" });
     assert.match(shim, /write\("wp\.autoLink\." \+ "https:\/\/example\.test", true\)/);
     assert.match(shim, /write\("wp\.brokerUrl", "ws:\/\/127\.0\.0\.1:4719"\)/);
@@ -220,7 +204,7 @@ describe("cdp-browser: userscript header + GM shim", () => {
     const injected = buildInjectionSource(HEADER, { origin: "https://example.test" });
     assert.ok(injected.includes(buildGmShim({ origin: "https://example.test" })));
     assert.match(injected, /__fixturePicker/);
-    assert.match(injected, /window\.__xferPickerInjected = true;$/);
+    assert.match(injected, new RegExp(`window\\.${INJECTION_FLAG} = true;$`));
     assert.ok(!injected.includes("==/UserScript=="));
   });
 });
@@ -243,142 +227,125 @@ describe("cdp-browser: the committed userscript artifact", () => {
   });
 });
 
-describe("cdp-browser: launchWithPicker", () => {
-  it("launches with a dedicated profile, ephemeral port and the injection flags", async () => {
-    const spawner = fakeSpawn();
-    const client = fakeClient();
-    const result = await launchWithPicker(
-      "https://example.test/app?x=1",
-      launchOptions({ spawn: spawner.spawn, connect: async () => client }),
+describe("cdp-browser: endpoint handling", () => {
+  it("normalises an http endpoint and refuses anything else", () => {
+    assert.equal(normalizeCdpEndpoint("http://127.0.0.1:9222/"), "http://127.0.0.1:9222");
+    assert.equal(normalizeCdpEndpoint("http://127.0.0.1:9222"), "http://127.0.0.1:9222");
+    assert.throws(() => normalizeCdpEndpoint("ws://127.0.0.1:9222"), /must be http\(s\)/);
+    assert.throws(() => normalizeCdpEndpoint("not a url"), /not a URL/);
+  });
+
+  it("validates /json/version and reports what it found", async () => {
+    const good = await startFakeBrowser();
+    assert.equal(await validateCdpEndpoint(good.endpoint), good.endpoint);
+
+    const wrong = await startFakeBrowser({ versionShape: "wrong" });
+    await assert.rejects(validateCdpEndpoint(wrong.endpoint), /did not look like Chrome DevTools/);
+  });
+
+  it("finds the matching tab instead of opening one", async () => {
+    const browser = await startFakeBrowser();
+    const tab = await findOrCreateTab(browser.endpoint, "https://example.test/app?x=1");
+    assert.equal(tab.id, "TAB-1");
+    assert.ok(!browser.http.some((call) => call.url.startsWith("/json/new")));
+  });
+
+  it("opens a tab through /json/new when none matches", async () => {
+    const browser = await startFakeBrowser({ targets: [] });
+    const tab = await findOrCreateTab(browser.endpoint, "https://example.test/other");
+    assert.equal(tab.id, "TAB-NEW");
+    assert.ok(browser.http.some((call) => call.url.includes(encodeURIComponent("https://example.test/other"))));
+  });
+
+  it("falls back to PUT when /json/new refuses POST", async () => {
+    const browser = await startFakeBrowser({ targets: [], newTabNeedsPut: true });
+    const tab = await findOrCreateTab(browser.endpoint, "https://example.test/put");
+    assert.equal(tab.id, "TAB-NEW");
+    assert.deepEqual(
+      browser.http.filter((call) => call.url.startsWith("/json/new")).map((call) => call.method),
+      ["POST", "PUT"],
     );
+  });
 
-    assert.equal(result.pid, 4_242);
-    assert.equal(result.cdpPort, 55_555);
-    assert.equal(result.wsEndpoint, "ws://127.0.0.1:55555/devtools/browser/BROWSER-1");
+  it("rejects a /json/new reply with no websocket url", async () => {
+    const browser = await startFakeBrowser({ targets: [], newTabShape: "bare" });
+    await assert.rejects(
+      findOrCreateTab(browser.endpoint, "https://example.test/bare"),
+      /no webSocketDebuggerUrl/,
+    );
+  });
+});
+
+describe("cdp-browser: connectAndInject", () => {
+  it("injects into the existing tab and reports the tab, not a process", async () => {
+    const browser = await startFakeBrowser();
+    const result = await connectAndInject(injectOptions(browser));
+
     assert.equal(result.injected, true);
-    assert.equal(result.targetId, "TARGET-1");
+    assert.equal(result.targetId, "TAB-1");
+    assert.equal(result.cdpHttpEndpoint, browser.endpoint);
+    assert.equal(result.wsEndpoint, `ws://127.0.0.1:${new URL(browser.endpoint).port}/ws`);
+    assert.ok(!("pid" in result), "the command must not pretend to own a browser process");
 
-    const [{ command, args, options }] = spawner.calls;
-    assert.equal(command, "/usr/bin/fake-chrome");
-    assert.ok(args.includes("--remote-debugging-port=0"));
-    assert.ok(args.some((arg) => arg.startsWith("--user-data-dir=")));
-    assert.ok(args.includes("--no-first-run"));
-    assert.ok(args.includes("--no-default-browser-check"));
-    assert.equal(options.detached, true);
-    assert.equal(options.stdio, "ignore");
-
-    const methods = client.calls.map((call) => call.method);
-    assert.deepEqual(methods, [
-      "Target.getTargets",
-      "Target.attachToTarget",
+    const methods = browser.calls.map((call) => call.method);
+    assert.deepEqual(methods.slice(0, 3), [
+      "Page.enable",
       "Page.addScriptToEvaluateOnNewDocument",
       "Page.navigate",
-      "Runtime.evaluate",
-      "close",
     ]);
-    const injectCall = client.calls.find((call) => call.method === "Page.addScriptToEvaluateOnNewDocument")!;
-    assert.equal(injectCall.sessionId, "SESSION-1");
-    assert.match(String(injectCall.params.source), /window\.__xferPickerInjected = true;/);
-    assert.match(String(injectCall.params.source), /wp\.autoLink\./);
-    const navigate = client.calls.find((call) => call.method === "Page.navigate")!;
+    assert.ok(methods.includes("Runtime.evaluate"));
+
+    const injectCall = browser.calls.find((call) => call.method === "Page.addScriptToEvaluateOnNewDocument")!;
+    const source = String(injectCall.params.source);
+    assert.match(source, new RegExp(`window\\.${INJECTION_FLAG} = true;`));
+    assert.match(source, /wp\.autoLink\./);
+    assert.match(source, /write\("wp\.brokerUrl", "ws:\/\/127\.0\.0\.1:4719"\)/);
+    assert.match(source, /__fixturePicker/);
+    assert.ok(!source.includes("==/UserScript=="), "the userscript header must be stripped");
+
+    const navigate = browser.calls.find((call) => call.method === "Page.navigate")!;
     assert.equal(navigate.params.url, "https://example.test/app?x=1");
   });
 
-  it("creates a target when Chrome offers no page of its own", async () => {
-    const client = fakeClient({ pageTargets: false });
-    const result = await launchWithPicker("http://localhost:3000/", launchOptions({ connect: async () => client }));
-    assert.equal(result.targetId, "TARGET-2");
-    assert.ok(client.calls.some((call) => call.method === "Target.createTarget"));
+  it("opens a tab when the browser shows none for that url", async () => {
+    const browser = await startFakeBrowser({ targets: [] });
+    const result = await connectAndInject(injectOptions(browser, { url: "http://localhost:3000/" }));
+    assert.equal(result.targetId, "TAB-NEW");
+    assert.equal(result.injected, true);
+    const navigate = browser.calls.find((call) => call.method === "Page.navigate")!;
+    assert.equal(navigate.params.url, "http://localhost:3000/");
   });
 
-  it("reports injected: false when the probe never sees the flag, keeping the browser", async () => {
-    const client = fakeClient({ injected: false });
-    const result = await launchWithPicker(
-      "https://example.test/",
-      launchOptions({ connect: async () => client, injectionTimeoutMs: 200 }),
-    );
+  it("reports injected: false when the probe never sees the flag", async () => {
+    const browser = await startFakeBrowser({ injected: false });
+    const result = await connectAndInject(injectOptions(browser, { injectionTimeoutMs: 200 }));
     assert.equal(result.injected, false);
-    assert.equal(result.pid, 4_242);
-    assert.ok(client.calls.some((call) => call.method === "Runtime.evaluate"));
+    assert.ok(browser.calls.some((call) => call.method === "Runtime.evaluate"));
   });
 
-  it("times out with the profile path when Chrome never publishes a port", async () => {
+  it("refuses a non-http(s) URL before touching the browser", async () => {
+    const browser = await startFakeBrowser();
     await assert.rejects(
-      launchWithPicker(
-        "https://example.test/",
-        launchOptions({
-          spawn: () => ({ pid: 4_242, once: () => {}, unref: () => {} }),
-          readyTimeoutMs: 200,
-        }),
-      ),
-      /did not publish a debugging port.*DevToolsActivePort/s,
-    );
-  });
-
-  it("refuses a non-http(s) URL before spawning anything", async () => {
-    let spawned = false;
-    await assert.rejects(
-      launchWithPicker(
-        "file:///etc/passwd",
-        launchOptions({
-          spawn: () => {
-            spawned = true;
-            return { pid: 1, once: () => {}, unref: () => {} };
-          },
-        }),
-      ),
+      connectAndInject(injectOptions(browser, { url: "file:///etc/passwd" })),
       /takes an http\(s\) URL/,
     );
-    assert.equal(spawned, false);
-  });
-});
-
-describe("cdp-browser: injectPicker", () => {
-  it("retries while the navigation destroys the execution context", async () => {
-    let evaluations = 0;
-    const client: CdpClient = {
-      async request(method) {
-        if (method === "Target.getTargets") return { targetInfos: [{ targetId: "T", type: "page" }] };
-        if (method === "Target.attachToTarget") return { sessionId: "S" };
-        if (method === "Runtime.evaluate") {
-          evaluations += 1;
-          if (evaluations < 3) throw new Error("Execution context was destroyed");
-          return { result: { value: true } };
-        }
-        return {};
-      },
-      close() {},
-    };
-    const outcome = await injectPicker(client, "https://example.test/", "window.x = 1;", {
-      attempts: 5,
-      sleep: async () => {},
-    });
-    assert.deepEqual(outcome, { targetId: "T", injected: true });
-    assert.equal(evaluations, 3);
+    assert.deepEqual(browser.http, []);
+    assert.deepEqual(browser.calls, []);
   });
 
-  it("requires a flattened session id", async () => {
-    const client: CdpClient = {
-      async request(method) {
-        if (method === "Target.getTargets") return { targetInfos: [{ targetId: "T", type: "page" }] };
-        if (method === "Target.attachToTarget") return {};
-        return {};
-      },
-      close() {},
-    };
+  it("refuses an endpoint that is not a CDP browser", async () => {
+    const browser = await startFakeBrowser({ versionShape: "wrong" });
+    await assert.rejects(connectAndInject(injectOptions(browser)), /did not look like Chrome DevTools/);
+    assert.deepEqual(browser.calls, []);
+  });
+
+  it("reports an unreachable endpoint with the MCP owner named", async () => {
+    const browser = await startFakeBrowser();
+    const deadEndpoint = browser.endpoint;
+    await browser.close();
     await assert.rejects(
-      injectPicker(client, "https://example.test/", "x", { sleep: async () => {} }),
-      /no sessionId/,
+      connectAndInject(injectOptions(browser, { cdpHttpEndpoint: deadEndpoint })),
+      /No CDP endpoint answered.*MCP server owns the browser/s,
     );
   });
 });
-
-/** Shape guard: the launch result is what the command tier prints. */
-export const LAUNCH_FIELDS: Array<keyof CdpLaunchResult> = [
-  "pid",
-  "cdpPort",
-  "wsEndpoint",
-  "profileDir",
-  "targetId",
-  "injected",
-];

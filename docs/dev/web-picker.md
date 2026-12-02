@@ -215,29 +215,51 @@ after the page mutates; the overlay only reports what the page currently shows.
 
 ## CDP injection (no Tampermonkey)
 
-`/xfer view picker <url>` launches your own Chrome with the SAME committed
-userscript injected over the DevTools Protocol — for pages you would rather
-not hand to a userscript manager at all:
+`/xfer view picker <url>` injects the SAME committed userscript into a tab of
+the browser the **chrome-devtools MCP server**
+(<https://github.com/ChromeDevTools/chrome-devtools-mcp>) drives — for pages you
+would rather not hand to a userscript manager at all:
 
 ```bash
 /xfer view picker https://example.com/app
 ```
 
-- **Binary** — `XFER_CHROME` wins, then the platform defaults
-  (`google-chrome-stable` / `google-chrome` / `chromium` / `chromium-browser` on
-  Linux, the app bundles on macOS, the Program Files / LocalAppData paths on
-  Windows). When none is found the error lists every location it probed.
-- **Profile** — a dedicated, persistent `<xfer dir>/cdp-profile`, so the page's
-  login state survives across invocations. Chrome's debugging port is ephemeral
-  (`--remote-debugging-port=0`); the real one is read back from
-  `<profile>/DevToolsActivePort` and reported in the toast.
+This command launches no browser and speaks no MCP protocol. It reuses the
+browser the MCP server already owns, through that browser's CDP HTTP endpoint,
+and it learns the endpoint from the server's own configuration:
+
+- **Requirement** — the chrome-devtools MCP server must be running. It may drive
+  a browser someone else started (add `--browser-url` to its args in
+  `.pi/mcp.json`) or launch its own — the default mode is supported too.
+
+```json
+{ "mcpServers": { "chrome-devtools": { "command": "npx", "args": ["-y", "chrome-devtools-mcp@latest", "--browser-url", "http://127.0.0.1:9222"] } } }
+```
+
+- **Endpoint lookup** — the server's `--browser-url` wins; otherwise
+  `XFER_CDP_ENDPOINT` is used. With neither, the command reads
+  `<userDataDir>/DevToolsActivePort`, the file Chrome writes in the MCP server's
+  DEFAULT mode, where the server launches Chrome lazily on its first tool call.
+  `<userDataDir>` is the entry's `--userDataDir` (`--user-data-dir`) when
+  present, else `$HOME/.cache/chrome-devtools-mcp/chrome-profile` — with a
+  `-<channel>` suffix for a non-stable `--channel`, and only when that directory
+  actually exists. If the file is not there yet, it refuses and asks for one
+  chrome-devtools MCP tool call (or `--browser-url` / `XFER_CDP_ENDPOINT`).
+  `--mcp-config <path>` points the command at a different config file. It never
+  starts a Chrome of its own.
+- **Profile** — whatever browser the MCP server drives. This command never
+  creates or seeds a profile, so login state and the debugging port belong to
+  the MCP server; switching profiles is a change there, not here.
+- **Tab** — the tab already showing the URL is reused; otherwise one is opened
+  through the browser's own CDP endpoint. A tab that is already open stays
+  open: closing it belongs to whoever owns the browser.
 - **Injection** — a GM shim stands in for Tampermonkey (`GM_getValue` /
   `GM_setValue` over `localStorage` under `xfer.gm.*`, plus `GM_addStyle`,
   `GM_setClipboard`, menu commands collected into an array, `unsafeWindow`),
   then the userscript body (`// ==UserScript==` header stripped) runs on every
   navigation of that tab, ending with `window.__xferPickerInjected = true` —
   the flag the command waits for before it reports success.
-- **Authorisation** — auto-link is pre-seeded for the launched origin only
+- **Authorisation** — auto-link is pre-seeded for the target origin only
   (`wp.autoLink.<origin>`); write ops stay OFF, because a command line cannot
   consent to an agent clicking around your page. Tick 「允许 agent 操作本页」 in
   the picker's settings when you want them.

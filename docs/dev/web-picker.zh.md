@@ -166,26 +166,44 @@ Tampermonkey 菜单里，标签跟随当前状态——手边没有指针时 `�
 
 ## CDP 注入（不需要 Tampermonkey）
 
-`/xfer view picker <url>` 启动你自己的 Chrome，并通过 DevTools Protocol 把**同一份**
-已提交的用户脚本注入进去——适合那些你根本不想交给用户脚本管理器接管的页面：
+`/xfer view picker <url>` 把**同一份**已提交的用户脚本注入到 **chrome-devtools MCP
+server**（<https://github.com/ChromeDevTools/chrome-devtools-mcp>）所驱动的浏览器标签页里——
+适合那些你根本不想交给用户脚本管理器接管的页面：
 
 ```bash
 /xfer view picker https://example.com/app
 ```
 
-- **浏览器二进制** — 先看 `XFER_CHROME`，然后是各平台默认位置（Linux 上是
-  `google-chrome-stable` / `google-chrome` / `chromium` / `chromium-browser`，
-  macOS 上是 app 包内的可执行文件，Windows 上是 Program Files / LocalAppData 下的路径）。
-  一个都找不到时，报错会列出探测过的每一个位置。
-- **Profile** — 专用的持久 `<xfer dir>/cdp-profile`，页面的登录状态跨次保留。调试端口是
-  临时的（`--remote-debugging-port=0`），真实端口从 `<profile>/DevToolsActivePort`
-  读回并写进提示。
+这条命令不启动任何浏览器，也不讲 MCP 协议。它通过那个浏览器的 CDP HTTP 端点，复用 MCP
+server 已经持有的浏览器，端点则从 MCP server 自身的配置里读出：
+
+- **前提** — chrome-devtools MCP server 必须在运行。它可以驱动别人启动的浏览器
+  （在 `.pi/mcp.json` 的 server args 里加上 `--browser-url`），也可以自己启动浏览器——
+  默认模式同样支持。
+
+```json
+{ "mcpServers": { "chrome-devtools": { "command": "npx", "args": ["-y", "chrome-devtools-mcp@latest", "--browser-url", "http://127.0.0.1:9222"] } } }
+```
+
+- **端点来源** — server 的 `--browser-url` 优先；没有就用 `XFER_CDP_ENDPOINT`。
+  两者都没有时，命令读取 `<userDataDir>/DevToolsActivePort`——这是 MCP server 处于
+  DEFAULT 模式（第一次工具调用才懒启动 Chrome）时由 Chrome 写下的文件。
+  `<userDataDir>` 优先取 entry 里的 `--userDataDir`（`--user-data-dir`）；否则是
+  `$HOME/.cache/chrome-devtools-mcp/chrome-profile`——若 `--channel` 不是 stable，
+  再带 `-<channel>` 后缀，且只在该目录确实存在时采用。文件还不存在时，命令直接拒绝，
+  并提示先让 agent 发起一次 chrome-devtools MCP 工具调用（或改用 `--browser-url` /
+  `XFER_CDP_ENDPOINT`）。`--mcp-config <path>` 可以指向另一份配置文件。本命令从不
+  自己启动 Chrome。
+- **Profile** — 由 MCP server 驱动的那个浏览器。本命令从不创建或预置 profile，登录状态
+  和调试端口都归 MCP server；要换 profile 就在那边换，不在这里。
+- **标签页** — 已经打开该 URL 的标签页会被复用；否则通过浏览器自己的 CDP 端点新开一个。
+  已经打开的标签页不会被关掉：关闭它属于浏览器的主人。
 - **注入** — 一层 GM shim 顶替 Tampermonkey（`GM_getValue` / `GM_setValue` 落在
   `localStorage` 的 `xfer.gm.*` 下，另加 `GM_addStyle`、`GM_setClipboard`、把菜单命令
   收集进一个数组、以及 `unsafeWindow`），随后是剥掉 `// ==UserScript==` 头的用户脚本正文，
   它在该标签页的每次导航时运行，末尾写入 `window.__xferPickerInjected = true`——命令就是
   等这个标志才报告成功。
-- **授权** — 只为被启动的那个 origin 预置 auto-link（`wp.autoLink.<origin>`）；write ops
+- **授权** — 只为目标 origin 预置 auto-link（`wp.autoLink.<origin>`）；write ops
   保持**关闭**，因为一行命令不能替你对「agent 在你的页面上点来点去」表示同意。需要时在
   picker 设置里勾上「允许 agent 操作本页」。
 - **Broker** — 必须已经 `/xfer broker start`，否则命令直接拒绝；同时用这个 broker 的实际

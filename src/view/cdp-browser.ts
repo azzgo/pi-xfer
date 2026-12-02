@@ -1,183 +1,58 @@
-/**
- * cdp-browser.ts — `/xfer view picker <url>`: launch the user's own Chrome with
- * the committed web-picker userscript injected over CDP.
- *
- * Why CDP instead of Tampermonkey: the picker needs a page side, and the two
- * install paths differ only in how the script reaches the page. Tampermonkey
- * owns the script lifecycle (install, update, per-origin grants); this module
- * injects the SAME committed artifact (`dist/web-picker.user.js`) into a page it
- * launched itself, so a user who never installed a userscript manager can still
- * pick elements. Nothing here rebuilds the userscript — the dist artifact is
- * canonical (`npm run build` owns it, artifact-freshness.test.ts checks it).
- *
- * Deliberate shape:
- *   - a DEDICATED, persistent user-data-dir (`<XFER_DIR>/cdp-profile`), so the
- *     page's login state survives across invocations (ADR-0007: the "live tab"
- *     philosophy — drive the session the user actually has, don't stand up a
- *     logged-out puppet profile);
- *   - `--remote-debugging-port=0` (ephemeral), because a fixed debugging port is
- *     a magnet for other tools; the real port is read from
- *     `<user-data-dir>/DevToolsActivePort` once Chrome writes it;
- *   - auto-link pre-authorised for the launched origin only, so the picker dials
- *     the broker without a settings visit. Write ops stay untouched: those are
- *     human-gated per origin, and a command line cannot consent to them.
- */
-import { spawn as nodeSpawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { XFER_DIR } from "../core/constants.ts";
 import { connectCdp, type CdpClient } from "./cdp-ws.ts";
 
-/** How long Chrome gets to write DevToolsActivePort after spawning. */
-export const CHROME_READY_TIMEOUT_MS = 10_000;
-/** How long the injected script gets to report itself running. */
 export const INJECTION_TIMEOUT_MS = 10_000;
-/** Poll cadence for both readiness waits. */
+
 const POLL_INTERVAL_MS = 100;
-/** The committed userscript bundle — what `npm run build` emits. */
+
 export const PICKER_DIST_PATH = path.join(import.meta.dirname, "..", "..", "dist", "web-picker.user.js");
-/** localStorage namespace of the GM shim (mirrors nothing in the userscript). */
+
 const GM_STORAGE_PREFIX = "xfer.gm.";
-/** Set by the injected wrapper, read back as the injection probe. */
+
 export const INJECTION_FLAG = "__xferPickerInjected";
 
-export interface CdpLaunchResult {
-  pid: number;
-  cdpPort: number;
-  wsEndpoint: string;
-  profileDir: string;
-  targetId: string;
-  /** False when Chrome came up but the injected script never reported itself. */
-  injected: boolean;
+export interface FetchLike {
+  (url: string, init?: { method?: string }): Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 }
 
-interface LaunchedChild {
-  pid?: number;
-  once(event: "error", listener: (error: Error) => void): unknown;
-  once(event: "spawn", listener: () => void): unknown;
-  unref?(): void;
+export interface CdpTargetInfo {
+  id?: string;
+  type?: string;
+  url?: string;
+  webSocketDebuggerUrl?: string;
 }
 
-export interface CdpBrowserDeps {
-  /** Child-process factory seam (tests never spawn a browser). */
-  spawn?: (command: string, args: string[], options: { detached: boolean; stdio: "ignore" }) => LaunchedChild;
-  /** CDP client factory seam. */
+export interface InjectDeps {
+  fetch?: FetchLike;
   connect?: (endpoint: string) => Promise<CdpClient>;
   existsSync?: (target: string) => boolean;
-  mkdirSync?: (target: string, options: { recursive: true }) => unknown;
   readFileSync?: (target: string, encoding: "utf-8") => string;
   sleep?: (ms: number) => Promise<void>;
-  hostPlatform?: NodeJS.Platform;
-  env?: NodeJS.ProcessEnv;
 }
 
-export interface LaunchWithPickerOptions extends CdpBrowserDeps {
-  executablePath?: string;
-  /** CDP port; 0 (the default) asks Chrome to pick a free one. */
-  port?: number;
-  /** Overrides the default `<xferDir>/cdp-profile`. */
-  profileDir?: string;
-  /** Defaults to XFER_DIR; kept injectable so tests stay off the real state dir. */
-  xferDir?: string;
-  /** Broker websocket URL seeded into GM `wp.brokerUrl` when the port was not 4719. */
+export interface ConnectAndInjectOptions extends InjectDeps {
+  
+  cdpHttpEndpoint: string;
+  url: string;
+  
   brokerUrl?: string;
-  readyTimeoutMs?: number;
   injectionTimeoutMs?: number;
-  /** Inject a specific userscript source instead of reading the dist artifact. */
+  
   pickerSource?: string;
+}
+
+export interface ConnectAndInjectResult {
+  
+  injected: boolean;
+  targetId: string;
+  
+  wsEndpoint: string;
+  cdpHttpEndpoint: string;
 }
 
 const sleepDefault = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Chrome/Chromium locations probed for this platform, env override first. */
-export function chromeCandidates(
-  platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env,
-): string[] {
-  const candidates: string[] = [];
-  if (env.XFER_CHROME) candidates.push(env.XFER_CHROME);
-  if (platform === "darwin") {
-    candidates.push(
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    );
-  } else if (platform === "win32") {
-    const roots = [
-      env.PROGRAMFILES,
-      env["PROGRAMFILES(X86)"],
-      env.LOCALAPPDATA,
-    ].filter((root): root is string => typeof root === "string" && root !== "");
-    for (const root of roots) {
-      candidates.push(
-        path.join(root, "Google", "Chrome", "Application", "chrome.exe"),
-        path.join(root, "Chromium", "Application", "chrome.exe"),
-      );
-    }
-  } else {
-    candidates.push("google-chrome-stable", "google-chrome", "chromium", "chromium-browser");
-  }
-  return candidates;
-}
-
-/** Look `name` up on PATH; absolute candidates are checked directly. */
-function isRunnable(
-  candidate: string,
-  pathEnv: string,
-  platform: NodeJS.Platform,
-  exists: (target: string) => boolean,
-): boolean {
-  if (path.isAbsolute(candidate)) return exists(candidate);
-  const names = platform === "win32" && !candidate.endsWith(".exe") ? [candidate, `${candidate}.exe`] : [candidate];
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
-    for (const name of names) if (exists(path.join(dir, name))) return true;
-  }
-  return false;
-}
-
-/** Resolve the Chrome binary to launch, or throw with everything that was probed. */
-export function resolveChromeBinary(options: {
-  executablePath?: string;
-  platform?: NodeJS.Platform;
-  env?: NodeJS.ProcessEnv;
-  existsSync?: (target: string) => boolean;
-} = {}): string {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const exists = options.existsSync ?? ((target: string) => fs.existsSync(target));
-  if (options.executablePath) {
-    // An explicit path is a user decision — trust it and let spawn() report a
-    // bad path, rather than second-guessing with a different binary.
-    return options.executablePath;
-  }
-  const candidates = chromeCandidates(platform, env);
-  const pathEnv = env.PATH ?? env.Path ?? "";
-  for (const candidate of candidates) {
-    if (isRunnable(candidate, pathEnv, platform, exists)) return candidate;
-  }
-  const probed = candidates.length > 0 ? candidates.map((c) => `  ${c}`).join("\n") : "  (nothing on this platform)";
-  throw new Error(
-    `No Chrome/Chromium binary found for /xfer view picker — probed:\n${probed}\n` +
-      "Install Google Chrome, or point XFER_CHROME at your browser binary.",
-  );
-}
-
-/** Parse `<user-data-dir>/DevToolsActivePort` (first line port, second line WS path). */
-export function parseDevToolsActivePort(
-  contents: string,
-  host = "127.0.0.1",
-): { port: number; wsPath: string; wsEndpoint: string } {
-  const lines = contents.split("\n").map((line) => line.trim()).filter((line) => line !== "");
-  const port = Number.parseInt(lines[0] ?? "", 10);
-  const wsPath = lines[1] ?? "";
-  if (!Number.isInteger(port) || port <= 0 || !wsPath.startsWith("/")) {
-    throw new Error(`Unreadable DevToolsActivePort contents: ${JSON.stringify(contents)}`);
-  }
-  return { port, wsPath, wsEndpoint: `ws://${host}:${port}${wsPath}` };
-}
-
-/** Drop the `// ==UserScript==` header block so only the script body is injected. */
 export function stripUserScriptHeader(source: string): string {
   if (!source.startsWith("// ==UserScript==")) return source;
   const endMarker = "// ==/UserScript==";
@@ -188,12 +63,6 @@ export function stripUserScriptHeader(source: string): string {
   return newline < 0 ? "" : source.slice(newline + 1);
 }
 
-/**
- * GM shim prepended to the injected userscript. Tampermonkey normally supplies
- * these globals; over CDP there is no manager, so the shim stands in with
- * localStorage (`xfer.gm.*`, JSON-encoded so booleans and arrays round-trip) and
- * records menu commands in an array instead of building a browser menu.
- */
 export function buildGmShim(seed: { origin: string; brokerUrl?: string }): string {
   const seedLines = [
     `  write("wp.autoLink." + ${JSON.stringify(seed.origin)}, true);`,
@@ -270,13 +139,12 @@ export function buildGmShim(seed: { origin: string; brokerUrl?: string }): strin
     "  };",
     "  globalThis.__XFER_CDP_MENU__ = menuCommands;",
     "  globalThis.unsafeWindow = window;",
-    "  // Seeded for the launched origin only; write ops (`wp.writeOps.*`) stay user-gated.",
+    "  // Seeded for the target origin only; write ops (`wp.writeOps.*`) stay user-gated.",
     ...seedLines,
     "})();",
   ].join("\n");
 }
 
-/** Shim + userscript body + the probe flag the injection wait looks for. */
 export function buildInjectionSource(
   pickerSource: string,
   seed: { origin: string; brokerUrl?: string },
@@ -289,8 +157,7 @@ export function buildInjectionSource(
   ].join("\n");
 }
 
-/** Read the committed userscript bundle; fail loudly when the build is missing. */
-export function readPickerSource(deps: CdpBrowserDeps = {}): string {
+export function readPickerSource(deps: InjectDeps = {}): string {
   const readFile = deps.readFileSync ?? ((target: string, encoding: "utf-8") => fs.readFileSync(target, encoding));
   const exists = deps.existsSync ?? ((target: string) => fs.existsSync(target));
   if (!exists(PICKER_DIST_PATH)) {
@@ -303,154 +170,132 @@ export function readPickerSource(deps: CdpBrowserDeps = {}): string {
   return source;
 }
 
-/** Wait for Chrome to publish its debugging port. */
-async function awaitDevToolsActivePort(
-  profileDir: string,
-  attempts: number,
-  deps: Required<Pick<CdpBrowserDeps, "existsSync" | "readFileSync" | "sleep">>,
-): Promise<{ port: number; wsPath: string; wsEndpoint: string }> {
-  const portFile = path.join(profileDir, "DevToolsActivePort");
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    if (deps.existsSync(portFile)) {
-      try {
-        return parseDevToolsActivePort(deps.readFileSync(portFile, "utf-8"));
-      } catch {
-        // Chrome writes the file before the port line is complete — retry.
-      }
-    }
-    await deps.sleep(POLL_INTERVAL_MS);
+export function normalizeCdpEndpoint(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`CDP endpoint is not a URL: ${raw} (expected something like http://127.0.0.1:9222)`);
   }
-  throw new Error(
-    `Chrome did not publish a debugging port within ${attempts * POLL_INTERVAL_MS}ms ` +
-      `(expected ${portFile}). Is another Chrome already using this profile?`,
-  );
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`CDP endpoint must be http(s), got ${parsed.protocol} (${raw})`);
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${pathname}`;
 }
 
-/** First `page` target Chrome opened for itself, so the picker reuses that tab. */
-async function firstPageTarget(client: CdpClient): Promise<string | undefined> {
-  const reply = (await client.request("Target.getTargets")) as {
-    targetInfos?: Array<{ targetId: string; type: string }>;
-  };
-  return reply?.targetInfos?.find((info) => info.type === "page")?.targetId;
-}
-
-/**
- * Attach to a page target, install the picker for every document it loads, then
- * navigate to `url` and wait for the injected wrapper to report itself.
- */
-export async function injectPicker(
-  client: CdpClient,
+async function fetchJson(
+  fetchImpl: FetchLike,
   url: string,
-  source: string,
-  options: { timeoutMs?: number; sleep?: (ms: number) => Promise<void>; attempts?: number } = {},
-): Promise<{ targetId: string; injected: boolean }> {
-  const sleep = options.sleep ?? sleepDefault;
-  const targetId =
-    (await firstPageTarget(client)) ??
-    (((await client.request("Target.createTarget", { url: "about:blank" })) as { targetId: string }).targetId);
-  const attached = (await client.request("Target.attachToTarget", { targetId, flatten: true })) as {
-    sessionId: string;
-  };
-  const sessionId = attached.sessionId;
-  if (!sessionId) throw new Error("CDP attachToTarget returned no sessionId (flatten: true expected)");
-  await client.request("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
-  await client.request("Page.navigate", { url }, sessionId);
+  init?: { method?: string },
+): Promise<unknown> {
+  let response: Awaited<ReturnType<FetchLike>>;
+  try {
+    response = await fetchImpl(url, init);
+  } catch (error) {
+    throw new Error(
+      `No CDP endpoint answered at ${url} — ${error instanceof Error ? error.message : String(error)}\n` +
+        "   The chrome-devtools MCP server owns the browser; make sure it is running.",
+    );
+  }
+  if (!response.ok) throw new Error(`CDP ${url} answered HTTP ${response.status}`);
+  return response.json();
+}
 
-  const attempts = options.attempts ?? Math.max(1, Math.ceil((options.timeoutMs ?? INJECTION_TIMEOUT_MS) / POLL_INTERVAL_MS));
+export async function validateCdpEndpoint(endpoint: string, deps: InjectDeps = {}): Promise<string> {
+  const fetchImpl = deps.fetch ?? (fetch as FetchLike);
+  const version = (await fetchJson(fetchImpl, `${endpoint}/json/version`)) as {
+    webSocketDebuggerUrl?: unknown;
+    Browser?: unknown;
+  };
+  if (typeof version?.webSocketDebuggerUrl !== "string") {
+    throw new Error(
+      `${endpoint}/json/version did not look like Chrome DevTools ` +
+        `(no webSocketDebuggerUrl) — the chrome-devtools MCP server must be running with a browser attached.`,
+    );
+  }
+  return endpoint;
+}
+
+export async function findOrCreateTab(
+  endpoint: string,
+  url: string,
+  deps: InjectDeps = {},
+): Promise<CdpTargetInfo & { webSocketDebuggerUrl: string }> {
+  const fetchImpl = deps.fetch ?? (fetch as FetchLike);
+  const listed = (await fetchJson(fetchImpl, `${endpoint}/json/list`)) as unknown;
+  if (!Array.isArray(listed)) throw new Error(`${endpoint}/json/list did not return a JSON array`);
+  const existing = (listed as CdpTargetInfo[]).find(
+    (target) => target?.type === "page" && target?.url === url && typeof target?.webSocketDebuggerUrl === "string",
+  );
+  if (existing) return existing as CdpTargetInfo & { webSocketDebuggerUrl: string };
+
+  // Chrome ≥ 111 wants PUT here; older builds and some wrappers only take POST.
+  const newUrl = `${endpoint}/json/new?${encodeURIComponent(url)}`;
+  let created: unknown;
+  try {
+    created = await fetchJson(fetchImpl, newUrl, { method: "POST" });
+  } catch {
+    created = await fetchJson(fetchImpl, newUrl, { method: "PUT" });
+  }
+  const target = created as CdpTargetInfo | undefined;
+  if (typeof target?.webSocketDebuggerUrl !== "string") {
+    throw new Error(`${endpoint}/json/new returned no webSocketDebuggerUrl for ${url}`);
+  }
+  return target as CdpTargetInfo & { webSocketDebuggerUrl: string };
+}
+
+async function awaitInjectionFlag(
+  client: CdpClient,
+  options: { attempts?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<boolean> {
+  const sleep = options.sleep ?? sleepDefault;
+  const attempts = options.attempts ?? Math.max(1, Math.ceil(INJECTION_TIMEOUT_MS / POLL_INTERVAL_MS));
   for (let attempt = 0; attempt < attempts; attempt++) {
     await sleep(POLL_INTERVAL_MS);
     try {
-      const probe = (await client.request(
-        "Runtime.evaluate",
-        { expression: `window.${INJECTION_FLAG} === true`, returnByValue: true },
-        sessionId,
-      )) as { result?: { value?: unknown } };
-      if (probe?.result?.value === true) return { targetId, injected: true };
+      const probe = (await client.request("Runtime.evaluate", {
+        expression: `window.${INJECTION_FLAG} === true`,
+        returnByValue: true,
+      })) as { result?: { value?: unknown } };
+      if (probe?.result?.value === true) return true;
     } catch {
       // The execution context is destroyed by the navigation in flight — retry.
     }
   }
-  return { targetId, injected: false };
+  return false;
 }
 
-/**
- * Launch Chrome with the picker injected into `url`. Resolves once the injected
- * script reports itself (or the injection timeout expires — the browser stays
- * open either way, `injected` says which happened).
- */
-export async function launchWithPicker(
-  url: string,
-  options: LaunchWithPickerOptions = {},
-): Promise<CdpLaunchResult> {
-  const parsed = new URL(url);
+export async function connectAndInject(options: ConnectAndInjectOptions): Promise<ConnectAndInjectResult> {
+  const parsed = new URL(options.url);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`/xfer view picker takes an http(s) URL, got ${parsed.protocol}`);
   }
-  const existsSync = options.existsSync ?? ((target: string) => fs.existsSync(target));
-  const readFileSync =
-    options.readFileSync ?? ((target: string, encoding: "utf-8") => fs.readFileSync(target, encoding));
-  const sleep = options.sleep ?? sleepDefault;
-  const spawn = options.spawn ?? (nodeSpawn as unknown as NonNullable<CdpBrowserDeps["spawn"]>);
-  const connect = options.connect ?? ((endpoint: string) => connectCdp(endpoint));
-  const mkdir = options.mkdirSync ?? ((target: string, opts: { recursive: true }) => fs.mkdirSync(target, opts));
+  const endpoint = normalizeCdpEndpoint(options.cdpHttpEndpoint);
+  await validateCdpEndpoint(endpoint, options);
 
-  const executablePath = resolveChromeBinary({
-    executablePath: options.executablePath,
-    platform: options.hostPlatform,
-    env: options.env,
-    existsSync,
-  });
-
-  const profileDir = options.profileDir ?? path.join(options.xferDir ?? XFER_DIR, "cdp-profile");
-  mkdir(profileDir, { recursive: true });
-  // A stale port file from the previous run would send us to a closed port.
-  const portFile = path.join(profileDir, "DevToolsActivePort");
-  try {
-    fs.rmSync(portFile, { force: true });
-  } catch {
-    // Not being able to clear it just means the wait may read a stale line.
-  }
-
-  const cdpPort = options.port ?? 0;
   const source = buildInjectionSource(options.pickerSource ?? readPickerSource(options), {
     origin: parsed.origin,
     brokerUrl: options.brokerUrl,
   });
 
-  const child = spawn(
-    executablePath,
-    [
-      `--remote-debugging-port=${cdpPort}`,
-      `--user-data-dir=${profileDir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "about:blank",
-    ],
-    { detached: true, stdio: "ignore" },
-  );
-  child.unref?.();
-  const pid = child.pid;
-  if (typeof pid !== "number") throw new Error(`Chrome failed to start (${executablePath}) reported no pid`);
-
-  const attempts = Math.max(
-    1,
-    Math.ceil((options.readyTimeoutMs ?? CHROME_READY_TIMEOUT_MS) / POLL_INTERVAL_MS),
-  );
-  const endpoint = await awaitDevToolsActivePort(profileDir, attempts, { existsSync, readFileSync, sleep });
-
-  const client = await connect(endpoint.wsEndpoint);
+  const tab = await findOrCreateTab(endpoint, parsed.href, options);
+  const connect = options.connect ?? ((target: string) => connectCdp(target));
+  const client = await connect(tab.webSocketDebuggerUrl);
   try {
-    const { targetId, injected } = await injectPicker(client, parsed.href, source, {
-      timeoutMs: options.injectionTimeoutMs,
-      sleep,
-    });
+    await client.request("Page.enable");
+    await client.request("Page.addScriptToEvaluateOnNewDocument", { source });
+    await client.request("Page.navigate", { url: parsed.href });
+    const attempts =
+      options.injectionTimeoutMs === undefined
+        ? undefined
+        : Math.max(1, Math.ceil(options.injectionTimeoutMs / POLL_INTERVAL_MS));
+    const injected = await awaitInjectionFlag(client, { attempts, sleep: options.sleep });
     return {
-      pid,
-      cdpPort: endpoint.port,
-      wsEndpoint: endpoint.wsEndpoint,
-      profileDir,
-      targetId,
       injected,
+      targetId: tab.id ?? "",
+      wsEndpoint: tab.webSocketDebuggerUrl,
+      cdpHttpEndpoint: endpoint,
     };
   } finally {
     client.close();
