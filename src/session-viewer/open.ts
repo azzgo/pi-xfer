@@ -1,10 +1,3 @@
-/**
- * Opens a generated snapshot in the user's browser.
- *
- * Fire-and-forget by design: the opener is unref'd and the promise resolves as
- * soon as the child process is spawned, so a slow (or never-closing) browser
- * process can never hold the caller — a pi command — open.
- */
 import { spawn } from "node:child_process";
 
 export interface OpenerChild {

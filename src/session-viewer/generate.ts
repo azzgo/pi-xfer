@@ -1,16 +1,3 @@
-/**
- * Session snapshot generation.
- *
- * The rendering base is pi's own `export-html` module (`exportFromFile`), which
- * takes a `themeName` — the `pi --export` CLI does not wire the theme through,
- * so its output is always the hardcoded dark palette. `exportFromFile` lives
- * under pi's `dist/`, which is not a documented API: it is resolved defensively
- * and, when absent or throwing, the CLI takes over as a dark-themed fallback.
- *
- * After rendering, two patches are injected as strings: a mermaid renderer and
- * the picker overlay (see `overlay.ts`) whose picks carry `{sessionId, msgId,
- * excerpt}` coordinates and reach the broker over its WebSocket.
- */
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
@@ -41,7 +28,6 @@ export interface GenerateDeps {
   resolveExporter?: () => Promise<SessionExporter | undefined>;
   exportViaCli?: (sessionFile: string, outputPath: string) => Promise<void>;
 }
-
 
 const THEME_TWEAK = `<style>
 :root { --toolPendingBg: #f8f4ec; --toolSuccessBg: #eef5ef; --toolErrorBg: #faf0ef; }
@@ -83,7 +69,6 @@ const MERMAID_PATCH = (runtime: string) => `<script>${runtime}</script>
   }, 500);
 </script>`;
 
-
 export function sessionIdFromJsonl(source: string): string {
   for (const line of source.split("\n")) {
     const trimmed = line.trim();
@@ -107,9 +92,6 @@ export function injectPatches(html: string, sessionId: string, brokerPort?: numb
   return injectAt(withPicker, "</head>", headBlock, true);
 }
 
-/** pi renders markdown client-side, so the fence appears as base64 session
- *  data at generate time — decode it and look there, plus the raw html for
- *  documents that already carry rendered fences. */
 function hasMermaidFence(html: string): boolean {
   if (/<code[^>]*class="[^"]*mermaid/.test(html)) return true;
   const match = /<script id="session-data"[^>]*>([^<]+)<\/script>/.exec(html);
@@ -146,7 +128,15 @@ export function piExportModulePath(): string | undefined {
   } catch {
     void 0;
   }
-  return modulePathFromNodeModules();
+  return modulePathFromManagedInstall() ?? modulePathFromNodeModules();
+}
+
+function modulePathFromManagedInstall(): string | undefined {
+  const root = process.env.PI_MANAGED_INSTALL_ROOT;
+  if (!root) return undefined;
+  const version = fs.readFileSync(path.join(root, "current-version"), "utf8").trim();
+  const candidate = path.join(root, "releases", version, "node_modules", PI_PACKAGE, EXPORT_MODULE);
+  return fs.existsSync(candidate) ? candidate : undefined;
 }
 
 function modulePathFromNodeModules(): string | undefined {

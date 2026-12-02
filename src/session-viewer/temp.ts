@@ -1,7 +1,3 @@
-/**
- * Snapshot temp files: one per `/xfer view session`, named so that a later run
- * can sweep the leftovers without keeping a registry.
- */
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";

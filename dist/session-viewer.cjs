@@ -900,7 +900,14 @@ function piExportModulePath() {
     if (candidate && fs.existsSync(candidate)) return candidate;
   } catch {
   }
-  return modulePathFromNodeModules();
+  return modulePathFromManagedInstall() ?? modulePathFromNodeModules();
+}
+function modulePathFromManagedInstall() {
+  const root = process.env.PI_MANAGED_INSTALL_ROOT;
+  if (!root) return void 0;
+  const version = fs.readFileSync(path4.join(root, "current-version"), "utf8").trim();
+  const candidate = path4.join(root, "releases", version, "node_modules", PI_PACKAGE, EXPORT_MODULE);
+  return fs.existsSync(candidate) ? candidate : void 0;
 }
 function modulePathFromNodeModules() {
   let dir = path4.dirname((0, import_node_url.fileURLToPath)(__xferImportMetaUrl));
