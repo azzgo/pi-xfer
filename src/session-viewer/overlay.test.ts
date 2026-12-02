@@ -1,8 +1,9 @@
 /**
  * overlay.test.ts — the injected picker script is a string, so it is checked
  * as a string: the contract frame names it must speak, the interaction hooks
- * it must expose, and the absence of the retired pick-mode toggle. It is never
- * evaluated here (no jsdom) — the browser pass is the manual verify skill.
+ * it must expose — the pick-mode gate, the note card, the fab's right-click and
+ * hover fan-out — and never evaluated here (no jsdom): the browser pass is the
+ * manual verify skill.
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -27,6 +28,35 @@ describe("overlayScript", () => {
     assert.equal(out.includes("pick: ON"), false);
     assert.equal(out.includes("pick: OFF"), false);
     assert.equal(out.includes("picking"), false);
+  });
+
+  it("starts in browsing mode and enters pick mode from the fab", () => {
+    const out = script();
+    assert.ok(out.includes("var pickMode = false;"), "the page loads in browsing mode");
+    assert.ok(out.includes("function setPickMode(on)"));
+    assert.ok(out.includes("document.body.style.cursor = pickMode ? 'crosshair' : '';"));
+    const fabClick = /fab\.onclick = function \(\) \{\n([\s\S]*?)\n  \};/.exec(out);
+    assert.ok(fabClick, "the fab keeps a click handler");
+    assert.ok(fabClick[1]!.includes("setPickMode(!pickMode)"), "a fab click toggles pick mode");
+    assert.equal(/setOpen/.test(fabClick[1]!), false, "a fab click no longer opens the panel");
+    assert.ok(out.includes("if (fab.dataset.dragged)"), "a drag never enters pick mode");
+  });
+
+  it("gates hover previews and entry clicks on pick mode", () => {
+    const out = script();
+    const hover = /document\.addEventListener\('pointerover', function \(event\) \{\n    if \(!pickMode\) return;[\s\S]*?refreshHover\(event\.target\);/.exec(out);
+    assert.ok(hover, "hover previews only run in pick mode");
+    const click = /document\.addEventListener\('click', function \(event\) \{\n    if \(!pickMode\) return;[\s\S]*?pickEntry\(entry\);/.exec(out);
+    assert.ok(click, "entry clicks only pick in pick mode");
+    assert.ok(out.includes("if (!pickMode || !hovered) return;"), "the selection hint is pick-mode only");
+  });
+
+  it("floats the mode hint chip while picking and drops it on exit", () => {
+    const out = script();
+    assert.ok(out.includes("modeHint.id = 'xfs-modehint';"));
+    assert.ok(out.includes("pick mode \\u2014 click messages to pick, Esc to exit"));
+    assert.ok(out.includes("modeHint.classList.toggle('on', pickMode);"));
+    assert.ok(out.includes("'#xfs-modehint{position:fixed;top:16px;left:50%"));
   });
 
   it("previews on hover and outlines picked entries", () => {
@@ -96,6 +126,17 @@ describe("overlayScript", () => {
     assert.ok(out.includes("pick.msgId === msgId"));
   });
 
+  it("closes the note card, then the panel, then pick mode on Escape", () => {
+    const out = script();
+    const esc = /if \(event\.key === 'Escape'\) \{([\s\S]*?)\n    \}/.exec(out);
+    assert.ok(esc, "Escape is handled");
+    const body = esc[1]!;
+    assert.ok(body.indexOf("if (noteId)") >= 0, "the note card closes first");
+    assert.ok(body.indexOf("if (noteId)") < body.indexOf("if (open)"), "the panel closes second");
+    assert.ok(body.indexOf("if (open)") < body.indexOf("if (pickMode)"), "pick mode is the last resort");
+    assert.ok(body.includes("setOpen(false)"));
+    assert.ok(body.includes("setPickMode(false)"));
+  });
   it("closes the panel on Escape and never alerts", () => {
     const out = script();
     assert.ok(out.includes("event.key === 'Escape'"));
@@ -119,5 +160,36 @@ describe("overlayScript", () => {
     const out = overlayScript({ sessionId: 'a"b</script>' });
     assert.ok(out.includes('var sessionId = "a\\"b\\u003c/script>";'));
     assert.equal(out.split("</script>").length, 2);
+  });
+
+  it("opens the panel from the fab's right-click and hover fan-out", () => {
+    const out = script();
+    assert.ok(out.includes("window.addEventListener('contextmenu', function (event) {"));
+    assert.ok(out.includes("if (event.target !== fab && !fab.contains(event.target)) return;"));
+    assert.ok(out.includes("setOpen(!open)"), "right-click toggles the panel");
+    assert.ok(out.includes("fab.addEventListener('pointerenter', function () { showFanOut(true); });"));
+    assert.ok(out.includes("fanOut.id = 'xfs-fanout';"));
+    assert.ok(out.includes('\'<button id="xfs-row-panel" type="button">panel</button>\''));
+    assert.ok(out.includes('picks <span id="xfs-fanpicks">0</span>'));
+    assert.ok(out.includes("function overFanRegion(x, y)"));
+    assert.ok(out.includes("showFanOut(false)"), "the fan-out dismisses when the pointer leaves");
+    assert.ok(out.includes("fanPicks.textContent = String(picks.length);"), "the picks row reports the count");
+    assert.ok(out.includes("setOpen(true)"), "either row opens the panel");
+  });
+
+  it("opens a note card on a second click of a picked entry", () => {
+    const out = script();
+    assert.ok(out.includes("function pickEntry(entry)"));
+    assert.ok(out.includes("if (isPicked(entry)) { openNoteCard(msgIdOf(entry)); return; }"));
+    assert.ok(out.includes("function openNoteCard(msgId)"));
+    assert.ok(out.includes("noteCard.id = 'xfs-note';"));
+    assert.ok(out.includes('id="xfs-note-text"'));
+    assert.ok(out.includes("noteText.value = pick.note || '';"), "the card shows the pick's note");
+    assert.ok(out.includes("pick.note = String(noteText.value || '').trim();"), "the card writes back into the pick");
+    assert.ok(out.includes("noteRemove.onclick = function () {"));
+    assert.ok(out.includes("if (msgId) unpick(msgId);"), "remove unpicks");
+    assert.ok(out.includes("noteClose.onclick = function () { closeNoteCard(); };"));
+    assert.ok(out.includes("function placeNoteCard(entry)"), "the card anchors near its entry");
+    assert.ok(out.includes("if (noteId && !pickByMsgId(noteId)) closeNoteCard();"), "one card at a time, dropped with its pick");
   });
 });

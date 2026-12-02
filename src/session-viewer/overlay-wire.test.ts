@@ -369,6 +369,64 @@ describe("overlay script ↔ broker contract", () => {
   });
 });
 
+// ---------- tests: interaction semantics (string-level) ----------
+
+describe("overlay interaction contract", () => {
+  it("enters pick mode from the fab and leaves it on Escape", () => {
+    const out = script();
+    assert.ok(out.includes("var pickMode = false;"), "the snapshot loads in browsing mode");
+    assert.ok(out.includes("function setPickMode(on)"));
+    assert.ok(out.includes("document.body.style.cursor = pickMode ? 'crosshair' : '';"), "pick mode is a crosshair cursor");
+    assert.ok(out.includes("setPickMode(!pickMode)"), "a fab click toggles pick mode");
+    assert.ok(out.includes("pick mode \\u2014 click messages to pick, Esc to exit"), "the mode hint explains the exit");
+    assert.ok(out.includes("modeHint.classList.toggle('on', pickMode);"), "the hint lives only while picking");
+  });
+
+  it("keeps the panel on the fab's right-click and hover fan-out", () => {
+    const out = script();
+    assert.ok(
+      out.includes("window.addEventListener('contextmenu', function (event) {"),
+      "contextmenu is a capture-phase shortcut",
+    );
+    assert.ok(out.includes("if (event.target !== fab && !fab.contains(event.target)) return;"));
+    assert.ok(out.includes("setOpen(!open)"), "right-click toggles the panel");
+    assert.ok(out.includes("fanOut.id = 'xfs-fanout';"));
+    assert.ok(out.includes('id="xfs-row-panel"'), "the fan-out offers the panel");
+    assert.ok(out.includes('id="xfs-fanpicks"'), "and the pick count");
+    assert.ok(out.includes("fanPicks.textContent = String(picks.length);"));
+  });
+
+  it("separates pick from mark: a picked entry opens its note card", () => {
+    const out = script();
+    assert.ok(out.includes("function pickEntry(entry)"));
+    assert.ok(
+      out.includes("if (isPicked(entry)) { openNoteCard(msgIdOf(entry)); return; }"),
+      "a second click marks instead of unpicking",
+    );
+    assert.ok(out.includes("function openNoteCard(msgId)"));
+    assert.ok(out.includes("noteCard.id = 'xfs-note';"));
+    assert.ok(out.includes("noteText.value = pick.note || '';"));
+    assert.ok(
+      out.includes("pick.note = String(noteText.value || '').trim();"),
+      "the card writes its note back into the same pick",
+    );
+    assert.ok(out.includes("noteRemove.onclick = function () {"), "the card can remove its pick");
+    assert.ok(
+      out.includes("if (noteId && !pickByMsgId(noteId)) closeNoteCard();"),
+      "only one card is open at a time",
+    );
+  });
+
+  it("keeps the delivery frames untouched by the mode work", () => {
+    const out = script();
+    assert.ok(out.includes("type: 'hello'"));
+    assert.ok(out.includes("type: 'targets.list'"));
+    assert.ok(out.includes("type: 'annotation.submit'"));
+    assert.ok(out.includes("note: pick.note || ''"));
+    assert.ok(out.includes("composePrompt(instruction.value, picks)"));
+  });
+});
+
 // ---------- tests: the real broker ----------
 
 describe("overlay frames against the real broker (loopback)", () => {

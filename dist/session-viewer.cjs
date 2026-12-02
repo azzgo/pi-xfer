@@ -137,6 +137,8 @@ function overlayScript(opts) {
   var connectTimer = 0;
   var open = false;
   var hovered = null;
+  var pickMode = false;
+  var noteId = '';
 
   var style = document.createElement('style');
   style.textContent = [
@@ -150,6 +152,23 @@ function overlayScript(opts) {
     '#xfs-fab .xfs-fabicon{font:600 20px/1 var(--wp-font);pointer-events:none}',
     '#xfs-cnt{position:absolute;bottom:-6px;right:-6px;min-width:20px;height:20px;border-radius:10px;background:#4f8cff;color:#fff;font:700 11px/20px var(--wp-font);text-align:center;padding:0 5px;box-shadow:0 0 0 2px #fff;pointer-events:none;transition:background .2s,color .2s}',
     '#xfs-cnt.xfs-zero{background:#e2e8f0;color:#64748b}',
+    '#xfs-modehint{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:100001;padding:6px 12px;border-radius:999px;background:#0f172a;color:#f8fafc;font:600 12px var(--wp-font);box-shadow:0 6px 20px rgba(15,23,42,.25);display:none;pointer-events:none;white-space:nowrap}',
+    '#xfs-modehint.on{display:block}',
+    '#xfs-fanout{position:fixed;z-index:100000;display:none;flex-direction:column;gap:6px;align-items:flex-end}',
+    '#xfs-fanout.on{display:flex}',
+    '#xfs-fanout button{background:#fff;color:#334155;border:1px solid var(--wp-line);border-radius:8px;padding:5px 10px;font:600 11px var(--wp-font);cursor:pointer;box-shadow:0 4px 14px rgba(15,23,42,.12);white-space:nowrap}',
+    '#xfs-fanout button:hover{border-color:#bfd4ff;color:var(--wp-accent-deep);background:#f4f8ff}',
+    '#xfs-note{position:fixed;z-index:99999;width:300px;background:#fff;border:1px solid var(--wp-line);border-radius:var(--wp-radius);box-shadow:var(--wp-shadow);font:12px/1.5 var(--wp-font);color:var(--wp-ink);display:none;flex-direction:column;padding:10px 12px;gap:7px}',
+    '#xfs-note .xfs-nhead{display:flex;align-items:center;gap:6px}',
+    '#xfs-note .xfs-nmsg{flex:1;min-width:0;font:11px/1.5 var(--wp-mono);color:#475569;background:var(--wp-soft);border:1px solid var(--wp-line);padding:3px 7px;border-radius:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#xfs-note .xfs-nclose{background:transparent;border:0;color:var(--wp-muted);font:600 12px var(--wp-font);cursor:pointer;padding:2px 6px;border-radius:6px}',
+    '#xfs-note .xfs-nclose:hover{background:#e8edf3;color:#334155}',
+    '#xfs-note .xfs-nprev{color:#94a3b8;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '#xfs-note textarea{width:100%;min-height:52px;font:12.5px/1.5 var(--wp-font);padding:6px 9px;border:1px solid var(--wp-line);border-radius:8px;background:#fff;color:var(--wp-ink);outline:none;resize:vertical}',
+    '#xfs-note textarea:focus{border-color:var(--wp-accent);box-shadow:0 0 0 3px rgba(79,140,255,.14)}',
+    '#xfs-note .xfs-nrow{display:flex;justify-content:flex-end;align-items:center;gap:8px}',
+    '#xfs-note .xfs-nremove{background:none;border:0;color:#ef4444;font:600 11px var(--wp-font);padding:3px 8px;border-radius:6px;cursor:pointer}',
+    '#xfs-note .xfs-nremove:hover{background:#fef2f2}',
     '#xfs-panel{position:fixed;top:80px;right:24px;z-index:99998;width:348px;max-height:80vh;background:#fff;border:1px solid var(--wp-line);border-radius:var(--wp-radius);box-shadow:var(--wp-shadow);color:var(--wp-ink);font:13px/1.5 var(--wp-font);display:none;flex-direction:column}',
     '#xfs-panel .xfs-ph{display:flex;align-items:center;gap:8px;padding:11px 14px;background:var(--wp-soft);border-bottom:1px solid var(--wp-line);user-select:none;cursor:move;border-radius:var(--wp-radius) var(--wp-radius) 0 0}',
     '#xfs-panel .xfs-ph b{flex:1;font-size:13px;font-weight:600}',
@@ -196,7 +215,7 @@ function overlayScript(opts) {
 
   var fab = document.createElement('div');
   fab.id = 'xfs-fab';
-  fab.title = 'session picks (drag to move, click to open)';
+  fab.title = 'session picks (click: pick mode, right-click: panel, drag to move)';
   fab.innerHTML = '<span class="xfs-fabicon">\\u2726</span><span id="xfs-cnt" class="xfs-zero">0</span>';
 
   var panel = document.createElement('div');
@@ -221,7 +240,26 @@ function overlayScript(opts) {
   selHint.id = 'xfs-sel-hint';
   selHint.textContent = 'selected text becomes the excerpt';
 
-  document.body.append(fab, panel, selHint);
+  var fanOut = document.createElement('div');
+  fanOut.id = 'xfs-fanout';
+  fanOut.innerHTML =
+    '<button id="xfs-row-panel" type="button">panel</button>' +
+    '<button id="xfs-row-picks" type="button">picks <span id="xfs-fanpicks">0</span></button>';
+
+  var modeHint = document.createElement('div');
+  modeHint.id = 'xfs-modehint';
+  modeHint.textContent = 'pick mode \\u2014 click messages to pick, Esc to exit';
+
+  var noteCard = document.createElement('div');
+  noteCard.id = 'xfs-note';
+  noteCard.innerHTML =
+    '<div class="xfs-nhead"><span class="xfs-nmsg" id="xfs-note-msg"></span>' +
+      '<button class="xfs-nclose" id="xfs-note-close" type="button" title="close (esc)">\\u2715</button></div>' +
+    '<div class="xfs-nprev" id="xfs-note-prev"></div>' +
+    '<textarea id="xfs-note-text" placeholder="note for this message\\u2026"></textarea>' +
+    '<div class="xfs-nrow"><button class="xfs-nremove" id="xfs-note-remove" type="button">remove pick</button></div>';
+
+  document.body.append(fab, fanOut, panel, noteCard, modeHint, selHint);
 
   var counter = document.getElementById('xfs-cnt');
   var pcount = document.getElementById('xfs-pcount');
@@ -236,6 +274,14 @@ function overlayScript(opts) {
   var statusLine = document.getElementById('xfs-status');
   var clear = document.getElementById('xfs-clear');
   var send = document.getElementById('xfs-send');
+  var fanPicks = document.getElementById('xfs-fanpicks');
+  var rowPanel = document.getElementById('xfs-row-panel');
+  var rowPicks = document.getElementById('xfs-row-picks');
+  var noteMsg = document.getElementById('xfs-note-msg');
+  var notePrev = document.getElementById('xfs-note-prev');
+  var noteText = document.getElementById('xfs-note-text');
+  var noteClose = document.getElementById('xfs-note-close');
+  var noteRemove = document.getElementById('xfs-note-remove');
 
   function entryOf(node) {
     if (!node || typeof node.closest !== 'function') return null;
@@ -336,6 +382,83 @@ function overlayScript(opts) {
     updateUi();
   }
 
+  function pickByMsgId(msgId) {
+    for (var i = 0; i < picks.length; i += 1) {
+      if (picks[i].msgId === msgId) return picks[i];
+    }
+    return null;
+  }
+
+  function setPickMode(on) {
+    pickMode = Boolean(on);
+    document.body.style.cursor = pickMode ? 'crosshair' : '';
+    modeHint.classList.toggle('on', pickMode);
+    if (!pickMode) {
+      if (hovered) hovered.classList.remove('xfs-hover');
+      hovered = null;
+      selHint.style.display = 'none';
+      closeNoteCard();
+    }
+    syncOutlines();
+  }
+
+  function inChrome(node) {
+    if (!node) return false;
+    return node === fab || fab.contains(node) || panel.contains(node) || noteCard.contains(node) ||
+      fanOut.contains(node) || selHint.contains(node);
+  }
+
+  function placeFanOut() {
+    var box = fab.getBoundingClientRect();
+    var width = fanOut.offsetWidth || 96;
+    var height = fanOut.offsetHeight || 62;
+    var left = box.left - width - 8;
+    if (left < 4) left = Math.max(4, Math.min(window.innerWidth - width - 4, box.right + 8));
+    var top = Math.max(4, Math.min(window.innerHeight - height - 4, box.top + (box.height - height) / 2));
+    fanOut.style.left = Math.round(left) + 'px';
+    fanOut.style.top = Math.round(top) + 'px';
+  }
+
+  function showFanOut(on) {
+    fanOut.classList.toggle('on', Boolean(on));
+    if (on) placeFanOut();
+  }
+
+  function closeNoteCard() {
+    noteId = '';
+    noteCard.style.display = 'none';
+  }
+
+  function placeNoteCard(entry) {
+    var box = entry.getBoundingClientRect();
+    var width = noteCard.offsetWidth || 300;
+    var height = noteCard.offsetHeight || 150;
+    var left = box.right + 10;
+    if (left + width > window.innerWidth - 8) left = box.left - width - 10;
+    var top = Math.min(box.top, window.innerHeight - height - 8);
+    noteCard.style.left = Math.round(Math.max(8, left)) + 'px';
+    noteCard.style.top = Math.round(Math.max(8, top)) + 'px';
+  }
+
+  function openNoteCard(msgId) {
+    var pick = pickByMsgId(msgId);
+    var entry = document.getElementById(ENTRY_PREFIX + msgId);
+    if (!pick || !entry) return;
+    noteId = msgId;
+    noteMsg.textContent = '#' + msgId;
+    notePrev.textContent = pick.excerpt;
+    noteText.value = pick.note || '';
+    noteCard.style.display = 'flex';
+    placeNoteCard(entry);
+    setTimeout(function () { try { noteText.focus(); } catch (error) { /* not focusable */ } }, 0);
+  }
+
+  function pickEntry(entry) {
+    if (isPicked(entry)) { openNoteCard(msgIdOf(entry)); return; }
+    closeNoteCard();
+    togglePick(entry);
+  }
+
   function jumpTo(msgId) {
     var entry = document.getElementById(ENTRY_PREFIX + msgId);
     if (!entry) { status = 'message not in this snapshot: ' + msgId; updateUi(); return; }
@@ -367,7 +490,7 @@ function overlayScript(opts) {
     if (!picks.length) {
       var empty = document.createElement('div');
       empty.className = 'xfs-empty';
-      empty.textContent = 'click messages in the snapshot to pick them';
+      empty.textContent = 'click the \\u2726 button for pick mode, then click messages';
       list.appendChild(empty);
       return;
     }
@@ -441,10 +564,38 @@ function overlayScript(opts) {
     }
   });
 
+  noteText.addEventListener('input', function () {
+    var pick = noteId ? pickByMsgId(noteId) : null;
+    if (!pick) return;
+    pick.note = String(noteText.value || '').trim();
+  });
+
+  noteClose.onclick = function () { closeNoteCard(); };
+
+  noteRemove.onclick = function () {
+    var msgId = noteId;
+    closeNoteCard();
+    if (msgId) unpick(msgId);
+  };
+
+  rowPanel.onclick = function (event) {
+    event.stopPropagation();
+    showFanOut(false);
+    setOpen(true);
+  };
+
+  rowPicks.onclick = function (event) {
+    event.stopPropagation();
+    showFanOut(false);
+    setOpen(true);
+  };
+
   function updateUi() {
     counter.textContent = String(picks.length);
+    fanPicks.textContent = String(picks.length);
     if (picks.length) counter.classList.remove('xfs-zero');
     else counter.classList.add('xfs-zero');
+    if (noteId && !pickByMsgId(noteId)) closeNoteCard();
     send.textContent = sending ? 'sending\\u2026' : 'SEND';
     send.disabled = sending || wsState === 'connecting';
     statusLine.textContent = status;
@@ -527,12 +678,39 @@ function overlayScript(opts) {
 
   fab.onclick = function () {
     if (fab.dataset.dragged) { fab.dataset.dragged = ''; return; }
-    setOpen(!open);
+    showFanOut(false);
+    setPickMode(!pickMode);
   };
+
+  fab.addEventListener('pointerenter', function () { showFanOut(true); });
+
+  window.addEventListener('contextmenu', function (event) {
+    if (!event.target || typeof event.target.closest !== 'function') return;
+    if (event.target !== fab && !fab.contains(event.target)) return;
+    event.stopPropagation();
+    event.preventDefault();
+    showFanOut(false);
+    setOpen(!open);
+  }, true);
+
+  function overFanRegion(x, y) {
+    var regions = [fab, fanOut];
+    for (var i = 0; i < regions.length; i += 1) {
+      var box = regions[i].getBoundingClientRect();
+      if (x >= box.left - 8 && x <= box.right + 8 && y >= box.top - 8 && y <= box.bottom + 8) return true;
+    }
+    return false;
+  }
+
+  document.addEventListener('pointermove', function (event) {
+    if (!fanOut.classList.contains('on')) return;
+    if (overFanRegion(event.clientX, event.clientY)) return;
+    showFanOut(false);
+  }, true);
 
   makeDraggable(fab, fab, {
     minW: 50, minH: 50,
-    onMoved: function () { fab.dataset.dragged = '1'; if (open) place(); }
+    onMoved: function () { fab.dataset.dragged = '1'; if (open) place(); if (fanOut.classList.contains('on')) placeFanOut(); }
   });
 
   makeDraggable(panel, panelHeader, {
@@ -542,6 +720,11 @@ function overlayScript(opts) {
 
   window.addEventListener('resize', function () {
     clampToViewport(fab, 50, 50);
+    if (fanOut.classList.contains('on')) placeFanOut();
+    if (noteId) {
+      var noteEntry = document.getElementById(ENTRY_PREFIX + noteId);
+      if (noteEntry) placeNoteCard(noteEntry);
+    }
     if (open && panelMoved) clampToViewport(panel, 348, 120);
     else if (open) place();
   });
@@ -565,31 +748,45 @@ function overlayScript(opts) {
       if (open && !sending) submit();
       return;
     }
-    if (event.key === 'Escape' && open) {
-      event.preventDefault();
-      setOpen(false);
+    if (event.key === 'Escape') {
+      if (noteId) {
+        event.preventDefault();
+        closeNoteCard();
+        return;
+      }
+      if (open) {
+        event.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (pickMode) {
+        event.preventDefault();
+        setPickMode(false);
+      }
     }
   }, true);
 
   document.addEventListener('pointerover', function (event) {
-    if (event.target === fab || panel.contains(event.target)) return;
+    if (!pickMode) return;
+    if (inChrome(event.target)) return;
     refreshHover(event.target);
   }, true);
 
   document.addEventListener('selectionchange', function () {
-    if (!hovered) return;
+    if (!pickMode || !hovered) return;
     if (selectionIn(hovered)) { hovered.classList.remove('xfs-hover'); placeSelHint(activeSelection(), hovered); }
     else { selHint.style.display = 'none'; if (!isPicked(hovered)) hovered.classList.add('xfs-hover'); }
   });
 
   document.addEventListener('click', function (event) {
-    if (event.target === fab || panel.contains(event.target) || selHint.contains(event.target)) return;
+    if (!pickMode) return;
+    if (inChrome(event.target)) return;
     var entry = entryOf(event.target);
     if (!entry) return;
     if (interactiveTarget(event.target, entry)) return;
     event.preventDefault();
     event.stopPropagation();
-    togglePick(entry);
+    pickEntry(entry);
   }, true);
 
   function connect() {

@@ -31,10 +31,14 @@ fork/leaf 深链、thinking 折叠、工具块、hljs、marked —— 我们的�
    渲染成 SVG 并替换 `<pre>`；失败以红字显示，不吞错。
 3. **Picker overlay**（`overlay.ts`，一个自包含的注入脚本）——
    web-picker 式可拖动 FAB（显示 pick 数量）+ 可展开面板：target
-   `<select>`、clear、✕、note 输入、`SEND`。没有模式开关：快照是只读的，
-   悬停任意 `[id^="entry-"]` 即显示 1px 虚线预览，点击即 pick（条目内存在
-   非折叠选区时用选区文本作摘录，否则用条目文本，上限 200 字）；再次点击
-   同一条目即丢弃该 msgId 的所有 pick。已 pick 的条目带 2px 琥珀色描边。
+   `<select>`、clear、✕、note 输入、`SEND`。交互照搬 web picker 的拾取模式：
+   页面默认是普通浏览态，点一下 FAB 进入拾取模式（十字光标、顶部居中的模式
+   提示块、悬停显示虚线预览），Esc 退出——若有 note 卡片或面板开着，Esc 先关
+   它们。拾取模式下点击 `[id^="entry-"]` 即为 pick（条目内存在非折叠选区时用
+   选区文本作摘录，否则用条目文本，上限 200 字）；再次点击已 pick 的条目不再
+   取消，而是打开该 pick 的 note 卡片，卡片的 `remove`、✕ 或面板里的 `remove`
+   才会丢弃该 msgId。已 pick 的条目带 2px 强调色描边。面板由 FAB 右键或悬停
+   扇出的两行（`panel`、`picks <count>`）打开，面板本身不进入拾取模式。
    落在页面自身可交互元素上的点击（链接、按钮、行内 onclick 展开块）交给
    页面处理，因此 tool 块照常展开。发送遵循 `src/core/wire.ts` 的 broker 契约 —— `hello` → `targets.list` →
    `annotation.submit` → `ack{handoff_id}` —— 结果（或

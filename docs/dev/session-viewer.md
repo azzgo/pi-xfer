@@ -34,12 +34,18 @@ marked — the injection surface is strictly smaller.
    render to SVG, replace the `<pre>`; failures surface as red text.
 3. **Picker overlay** (`overlay.ts`, one self-contained injected script) —
    web-picker-style draggable FAB (pick count) + expandable panel with a
-   target `<select>`, clear, ✕, note input and `SEND`. No mode gate: the
-   snapshot is read-only, so hovering any `[id^="entry-"]` shows a 1px dashed
-   preview and a click picks it (a non-collapsed selection inside the entry
-   becomes the excerpt, the entry text otherwise, 200 chars); clicking the
-   same entry again drops that msgId's picks. Picked entries carry a 2px
-   amber outline. Clicks that land on the page's own affordances (links,
+   target `<select>`, clear, ✕, note input and `SEND`. Interaction copies the
+   web picker's pick mode: the page opens in plain browsing mode, a FAB click
+   enters pick mode (crosshair cursor, a hint chip at the top center, dashes on
+   hover), and Esc leaves it — Esc closes the note card or the panel first if
+   either is up. In pick mode a click on an `[id^="entry-"]` picks it (a
+   non-collapsed selection inside the entry becomes the excerpt, the entry text
+   otherwise, 200 chars); a second click on an already-picked entry opens that
+   pick's note card instead of unpicking, and the card's `remove`, its ✕, or
+   the panel's `remove` drops the msgId. Picked entries carry a 2px accent
+   outline. The panel opens from the FAB's right-click or from the two rows its
+   hover fan-out reveals (`panel`, `picks <count>`) and never enters pick mode
+   itself. Clicks that land on the page's own affordances (links,
    buttons, the inline-onclick expanders) are left to the page, so expanding a
    tool block still works. Send is the broker contract from `src/core/wire.ts` —
    `hello` → `targets.list` → `annotation.submit` → `ack{handoff_id}` — with
