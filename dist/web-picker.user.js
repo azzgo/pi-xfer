@@ -1238,6 +1238,7 @@
     "pick.added": { en: "Picked {sel}", zh: "已选中 {sel}" },
     "pick.deleted": { en: "Deleted {sel}", zh: "已删除 {sel}" },
     "pick.cleared": { en: "Cleared {n} picks", zh: "已清空 {n} 条标注" },
+    "pick.clearedAll": { en: "Cleared {n} picks + record", zh: "已清空 {n} 条标注及操作记录" },
     "pick.layers": { en: "{n}", zh: "{n}层" },
     "group.added": { en: "Added to group ({n} total)", zh: "已加入组合（共 {n} 项）" },
     "group.removed": { en: "Removed from group ({n} left)", zh: "已移出组合（剩 {n} 项）" },
@@ -2194,7 +2195,7 @@
       #fabstack.hidden #fab { transform: scale(.28); opacity: .5; border-radius: 50%; }
       #fabstack.hidden #fab:hover { transform: translateY(-2px); opacity: 1; border-radius: 11px; }
       #fabstack.hidden #cnt, #fabstack.hidden #dot { display: none; }
-      #fabstack.pickmode { display: none; }
+      #fabstack.pickmode, #fabstack.guest { display: none; }
       /* 角标只报数，不再是第二个可点热区 */
       #cnt { position: absolute; bottom: -6px; right: -6px; min-width: 20px; height: 20px; border-radius: 10px;
         background: #475569; color: #f1f5f9; font: 700 11px/20px var(--wp-font); text-align: center; padding: 0 5px;
@@ -2635,7 +2636,10 @@
       const recording = ctx.recState && ctx.recState.active;
       rec.textContent = recording ? t("recstop") : t("panel.record");
       rec.title = t("panel.record.title");
-      rec.addEventListener("click", () => ctx.toggleRecord());
+      rec.addEventListener("click", () => {
+        ctx.toggleRecord();
+        if (ctx.recState.active) ctx.closePanel();
+      });
       row.append(pick, rec);
       box.append(lead, row);
       elPlist.appendChild(box);
@@ -2722,6 +2726,9 @@
       ctx.panelDrag.clamp();
       if (ctx.conn.getState() === "on") ctx.refreshTargets();
       else ctx.renderTargetCombo();
+      if (ctx.conn.getState() === "on") ctx.refreshTargets();
+      else ctx.renderTargetCombo();
+      if (ctx.setFabGuest) ctx.setFabGuest(true);
     }
     function closePanel() {
       panelOpen = false;
@@ -2732,6 +2739,7 @@
       ctx.closeDrop();
       ctx.closeSendMenu();
       elPanel.style.display = "none";
+      if (ctx.setFabGuest) ctx.setFabGuest(false);
       renderPickMarks();
     }
     ctx.closePanel = closePanel;
@@ -3656,10 +3664,12 @@
     }, true);
     elClear.addEventListener("click", () => {
       const n = loadBatch().length;
-      if (!n) return;
+      const hadRec = !!(ctx.getRecord && ctx.getRecord());
+      if (!n && !hadRec) return;
       ctx.clearBatch();
+      if (hadRec && ctx.clearRecord) ctx.clearRecord();
       ctx.renderPanel();
-      toast(t("pick.cleared", { n }));
+      toast(hadRec && n ? t("pick.clearedAll", { n }) : n ? t("pick.cleared", { n }) : t("record.deleted"));
     });
     elConn.addEventListener("click", () => {
       if (conn.getState() === "on") {
@@ -4012,11 +4022,13 @@
         });
       }
       renderBagCombo();
+      if (ctx.setFabGuest) ctx.setFabGuest(true);
     }
     function closeDrawer() {
       bagOpen = false;
       drawer.style.display = "none";
       closeBagDrop();
+      if (ctx.setFabGuest) ctx.setFabGuest(false);
     }
     ctx.closeBag = closeDrawer;
     function toggleBag() {
@@ -4246,8 +4258,16 @@
     }
     ctx.toggleFab = toggleFab;
     ctx.isFabHidden = () => fabHidden;
+    let fabGuest = false;
+    function applyFabGuest() {
+      elFabStack.classList.toggle("guest", fabGuest && !(ctx.recState && ctx.recState.active));
+    }
+    ctx.setFabGuest = (on) => {
+      fabGuest = on;
+      applyFabGuest();
+    };
+    ctx.refreshFabGuest = applyFabGuest;
     snapHidden();
-    applyFabHidden();
     let drag = null;
     function fabPointerDown(e) {
       if (!ctx.isFabTarget(e)) return;
@@ -4717,6 +4737,8 @@
       };
       save();
       renderRecBar();
+      if (ctx.refreshFabGuest) ctx.refreshFabGuest();
+      toast(t("record.started"));
       startUrlWatch();
       toast(t("record.started"));
     }
@@ -4734,6 +4756,7 @@
     function stop(discard) {
       if (status !== "rec" || !rec) return;
       stopUrlWatch();
+      if (inputEl) commitInput(inputEl);
       clearTimeout(inputTimer);
       inputTimer = null;
       inputEl = null;
@@ -4766,6 +4789,7 @@
       }
       save();
       renderRecBar();
+      if (ctx.refreshFabGuest) ctx.refreshFabGuest();
       if (ctx.refreshCount) ctx.refreshCount();
     }
     ctx.startRecord = start;

@@ -178,6 +178,8 @@ export function initRecord(ctx) {
     };
     save();
     renderRecBar();
+    if (ctx.refreshFabGuest) ctx.refreshFabGuest();   // 录制开始 → fab 摘掉 guest 让位
+    toast(t('record.started'));
     startUrlWatch();
     toast(t('record.started'));
   }
@@ -199,6 +201,7 @@ export function initRecord(ctx) {
   function stop(discard) {
     if (status !== 'rec' || !rec) return;
     stopUrlWatch();
+    if (inputEl) commitInput(inputEl);    // 停录前先落终值：去抖窗口内的最后一段字也是「最终值」
     clearTimeout(inputTimer); inputTimer = null; inputEl = null;
     rec.end = now();
     rec.url1 = location.href;
@@ -226,6 +229,7 @@ export function initRecord(ctx) {
     }
     save();
     renderRecBar();
+    if (ctx.refreshFabGuest) ctx.refreshFabGuest();   // 录制结束 → fab 回到浮窗互斥规则
     if (ctx.refreshCount) ctx.refreshCount();
   }
   ctx.startRecord = start;

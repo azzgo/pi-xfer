@@ -26,8 +26,15 @@ export function initFab(ctx) {
   }
   ctx.toggleFab = toggleFab;
   ctx.isFabHidden = () => fabHidden;
+  // 浮窗互斥：panel / Bag 在屏时 trigger 让位；录制期间例外（rec bar 独立于 fab，
+  // 但录制中人还需要 fab 扇出面板入口）。持久隐藏（toggleFab）不受此影响。
+  let fabGuest = false;
+  function applyFabGuest() {
+    elFabStack.classList.toggle('guest', fabGuest && !(ctx.recState && ctx.recState.active));
+  }
+  ctx.setFabGuest = (on) => { fabGuest = on; applyFabGuest(); };
+  ctx.refreshFabGuest = applyFabGuest;
   snapHidden();
-  applyFabHidden();
   let drag = null;
   function fabPointerDown(e) {
     if (!ctx.isFabTarget(e)) return;

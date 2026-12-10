@@ -265,8 +265,9 @@ export function initBag(ctx) {
       void ctx.refreshTargets().then(() => { if (bagOpen) renderBagCombo(); });
     }
     renderBagCombo();
+    if (ctx.setFabGuest) ctx.setFabGuest(true);
   }
-  function closeDrawer() { bagOpen = false; drawer.style.display = 'none'; closeBagDrop(); }
+  function closeDrawer() { bagOpen = false; drawer.style.display = 'none'; closeBagDrop(); if (ctx.setFabGuest) ctx.setFabGuest(false); }
   ctx.closeBag = closeDrawer;
   function toggleBag() { if (bagOpen) closeDrawer(); else openDrawer(); }
   ctx.toggleBag = toggleBag;

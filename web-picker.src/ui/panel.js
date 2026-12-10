@@ -61,7 +61,7 @@ export function initPanel(ctx) {
     const recording = ctx.recState && ctx.recState.active;
     rec.textContent = recording ? t('recstop') : t('panel.record');
     rec.title = t('panel.record.title');
-    rec.addEventListener('click', () => ctx.toggleRecord());
+    rec.addEventListener('click', () => { ctx.toggleRecord(); if (ctx.recState.active) ctx.closePanel(); });
     row.append(pick, rec);
     box.append(lead, row);
     elPlist.appendChild(box);
@@ -149,11 +149,14 @@ export function initPanel(ctx) {
     elPanel.style.display = 'flex';
     ctx.panelDrag.clamp();
     if (ctx.conn.getState() === 'on') ctx.refreshTargets(); else ctx.renderTargetCombo();
+    if (ctx.conn.getState() === 'on') ctx.refreshTargets(); else ctx.renderTargetCombo();
+    if (ctx.setFabGuest) ctx.setFabGuest(true);
   }
   function closePanel() {
     panelOpen = false;
     if (markRaf) { cancelAnimationFrame(markRaf); markRaf = 0; }
     ctx.closeDrop(); ctx.closeSendMenu(); elPanel.style.display = 'none';
+    if (ctx.setFabGuest) ctx.setFabGuest(false);
     renderPickMarks();
   }
   ctx.closePanel = closePanel;

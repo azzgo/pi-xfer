@@ -77,6 +77,7 @@ const STRINGS = {
   'pick.added': { en: 'Picked {sel}', zh: '已选中 {sel}' },
   'pick.deleted': { en: 'Deleted {sel}', zh: '已删除 {sel}' },
   'pick.cleared': { en: 'Cleared {n} picks', zh: '已清空 {n} 条标注' },
+  'pick.clearedAll': { en: 'Cleared {n} picks + record', zh: '已清空 {n} 条标注及操作记录' },
   'pick.layers': { en: '{n}', zh: '{n}层' },
   'group.added': { en: 'Added to group ({n} total)', zh: '已加入组合（共 {n} 项）' },
   'group.removed': { en: 'Removed from group ({n} left)', zh: '已移出组合（剩 {n} 项）' },

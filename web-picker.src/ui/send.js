@@ -183,10 +183,12 @@ export function initSend(ctx) {
   }, true);
   elClear.addEventListener('click', () => {
     const n = loadBatch().length;
-    if (!n) return;
+    const hadRec = !!(ctx.getRecord && ctx.getRecord());
+    if (!n && !hadRec) return;
     ctx.clearBatch();                          // 标注是轻量草稿，清空不做二次确认
+    if (hadRec && ctx.clearRecord) ctx.clearRecord();   // record 同属页面草稿，与 send/stage 一并清
     ctx.renderPanel();
-    toast(t('pick.cleared', { n }));
+    toast(hadRec && n ? t('pick.clearedAll', { n }) : n ? t('pick.cleared', { n }) : t('record.deleted'));
   });
   // 未连接时点击 = 直接按已存/默认地址发起连接（不再先弹设置）；仅配对失败才打开设置
   elConn.addEventListener('click', () => {
