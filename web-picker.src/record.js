@@ -178,7 +178,7 @@ export function initRecord(ctx) {
     };
     save();
     renderRecBar();
-    if (ctx.refreshFabGuest) ctx.refreshFabGuest();   // 录制开始 → fab 摘掉 guest 让位
+    if (ctx.setFabGuest) ctx.setFabGuest(true);
     toast(t('record.started'));
     startUrlWatch();
     toast(t('record.started'));
@@ -229,7 +229,7 @@ export function initRecord(ctx) {
     }
     save();
     renderRecBar();
-    if (ctx.refreshFabGuest) ctx.refreshFabGuest();   // 录制结束 → fab 回到浮窗互斥规则
+    if (ctx.setFabGuest) ctx.setFabGuest(false);
     if (ctx.refreshCount) ctx.refreshCount();
   }
   ctx.startRecord = start;

@@ -4260,13 +4260,12 @@
     ctx.isFabHidden = () => fabHidden;
     let fabGuest = false;
     function applyFabGuest() {
-      elFabStack.classList.toggle("guest", fabGuest && !(ctx.recState && ctx.recState.active));
+      elFabStack.classList.toggle("guest", fabGuest);
     }
     ctx.setFabGuest = (on) => {
       fabGuest = on;
       applyFabGuest();
     };
-    ctx.refreshFabGuest = applyFabGuest;
     snapHidden();
     let drag = null;
     function fabPointerDown(e) {
@@ -4737,7 +4736,7 @@
       };
       save();
       renderRecBar();
-      if (ctx.refreshFabGuest) ctx.refreshFabGuest();
+      if (ctx.setFabGuest) ctx.setFabGuest(true);
       toast(t("record.started"));
       startUrlWatch();
       toast(t("record.started"));
@@ -4789,7 +4788,7 @@
       }
       save();
       renderRecBar();
-      if (ctx.refreshFabGuest) ctx.refreshFabGuest();
+      if (ctx.setFabGuest) ctx.setFabGuest(false);
       if (ctx.refreshCount) ctx.refreshCount();
     }
     ctx.startRecord = start;
