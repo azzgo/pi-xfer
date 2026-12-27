@@ -310,5 +310,4 @@ see, not what you would expect.
 - **Nothing about wake-up latency.** A serverless actor that is asleep is woken by the engine's own
   schedule; the example does not measure it.
 - **Nothing across rivetkit majors.** The example pins `2.3.26` and makes no promise past it.
-- **Nothing about this node as a source of work on a schedule.** Per the milestone's scope line, the
-  example stops at the round trip.
+- **Nothing about this node as a source of work on a schedule.** The example stops at the round trip.

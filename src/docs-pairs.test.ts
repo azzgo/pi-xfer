@@ -16,7 +16,7 @@ import { describe, it } from "node:test";
 const root = path.join(import.meta.dirname, "..");
 const skippedDirectories = new Set(["node_modules", ".git", ".agents", ".pi", ".pig", "skills", "dist"]);
 const agentFacing = new Set(["AGENTS.md", "CONTEXT.md"]);
-const agentFacingDirectories = ["docs/adr", "docs/milestones"];
+const agentFacingDirectories = ["docs/adr"];
 const provenance = "英文原文";
 
 function markdownFiles(directory = root, found: string[] = []): string[] {

@@ -96,6 +96,3 @@ Observations from the live deployment on 2026-10-17, recorded as measurements ra
 - ADR 0013 (mesh transport) — why documents are inlined, and the engine/queue model this qualifies.
 - ADR 0017 (per-host runner pools) — pool placement, referenced by the deployment shapes above.
 - `docs/guides/mesh-setup.md` — the operator instructions this ADR deliberately does not repeat.
-- `docs/milestones/notes-mesh-transport-encryption.md` — the underlying investigation (§1–11),
-  including the empirical `http://` → plaintext-WebSocket check.
-- `docs/milestones/phase3-features.md` — P1-C's decline, which this ADR depends on.

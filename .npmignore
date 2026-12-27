@@ -1,7 +1,7 @@
 # The npm tarball ships the extension, not the repository's documentation.
 #
-# `docs/` is a repository asset: the guides, the ADRs and the milestone notes
-# live in git and on the website. The published package carries the extension
+# `docs/` is a repository asset: the guides and the ADRs live in git and on the
+# website. The published package carries the extension
 # itself — the code, the committed build products, the skills and the context
 # file — and nothing a reader would have to keep in sync with a release.
 #

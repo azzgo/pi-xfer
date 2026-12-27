@@ -334,7 +334,7 @@ describe("mcp-gateway: stdout purity", () => {
 //
 // The gateway never talks to an engine itself: `xfer_mesh_send` forks the CLI,
 // so driving it end to end means a control plane this test starts. That is what
-// `phase4-design-p2.md` asks for, and an argv-only assertion does not satisfy it:
+// the design asks for, and an argv-only assertion does not satisfy it:
 // the join and the fail-closed preflight would go unexercised by this file.
 //
 // It is **skipped, not faked**, for two reasons that belong to the machine and

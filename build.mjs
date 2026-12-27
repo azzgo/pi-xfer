@@ -12,7 +12,7 @@
 // 3. broker.cjs / 4. admin.cjs — esbuild CJS bundles of the two daemons the
 //    managers spawn. Bundling them drops the daemon's dependency on node's
 //    experimental type stripping AND on a node_modules resolvable from the
-//    caller's project (see docs/milestones/phase2-design-p0b.md).
+//    caller's project.
 //
 // Every builder is exported so artifact-freshness.test.ts can rebuild to a
 // temp file and assert the committed artifact is byte-identical (漏提交防线).
