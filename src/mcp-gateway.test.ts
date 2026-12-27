@@ -125,6 +125,7 @@ describe("mcp-gateway: JSON-RPC handshake", () => {
     assert.equal(init?.result.protocolVersion, "2025-06-18");
     assert.equal(init?.result.capabilities.tools.listChanged, false);
     assert.equal(init?.result.serverInfo.name, "xfer-gateway");
+    assert.match(init?.result.instructions, /send-only.*cannot receive replies/);
 
     assert.equal(list?.id, 2);
     assert.deepEqual(list?.result.tools.map((tool: any) => tool.name), ["xfer_send", "xfer_mesh_send", "xfer_list"]);
@@ -136,7 +137,7 @@ describe("mcp-gateway: JSON-RPC handshake", () => {
     }
     const send = list?.result.tools.find((tool: any) => tool.name === "xfer_send");
     assert.deepEqual(send.inputSchema.required, ["target", "summary", "document", "kind"]);
-    assert.deepEqual(send.inputSchema.properties.kind.enum, ["task", "notification"]);
+    assert.deepEqual(send.inputSchema.properties.kind.enum, ["notification"]);
     assert.equal("preflight" in send.inputSchema.properties, false, "--no-preflight is not a model-reachable flag");
 
     assert.equal(listing?.id, 3);
@@ -158,14 +159,28 @@ describe("mcp-gateway: exact argv per tool", () => {
     const dir = freshDir();
     const stub = stubAdapterd(dir, { stdout: "msg-1 delivered\n" });
     const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
-      call(2, "xfer_send", { target: "peer", summary: "do the thing", document: "# Hello\n\nbody", kind: "task" }),
+      call(2, "xfer_send", { target: "peer", summary: "do the thing", document: "# Hello\n\nbody", kind: "notification" }),
     ]);
     assert.equal(result.code, 0, result.stderr);
     const [argv] = recordedArgv(stub.log);
-    assert.deepEqual(argv, ["send", "peer", argv?.[2], "do the thing", "--kind", "task", "--from", "host-a", "--dir", dir]);
+    assert.deepEqual(argv, ["send", "peer", argv?.[2], "do the thing", "--kind", "notification", "--from", "host-a", "--dir", dir]);
     assert.equal(path.dirname(argv?.[2] ?? ""), os.tmpdir(), "the document goes through a temp file");
     assert.equal(result.frames[0]?.result.isError, false);
     assert.deepEqual(result.frames[0]?.result.structuredContent, { handoff_id: "msg-1", outcome: "delivered", target: "peer" });
+  });
+
+  it("refuses a task send without forking the CLI: this gateway has no inbox to receive the reply", async () => {
+    const dir = freshDir();
+    const stub = stubAdapterd(dir, { stdout: "msg-1 delivered\n" });
+    const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
+      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "task" }),
+    ]);
+    const frame = result.frames[0];
+    assert.equal(frame?.result.isError, true);
+    assert.equal(frame?.result.structuredContent.outcome, "not-delivered");
+    assert.equal(frame?.result.structuredContent.target, "peer");
+    assert.match(frame?.result.structuredContent.detail, /send-only/);
+    assert.deepEqual(recordedArgv(stub.log), [], "a refused task must not reach the CLI");
   });
 
   it("xfer_mesh_send forks `mesh send …` with the same shape", async () => {
@@ -194,7 +209,7 @@ describe("mcp-gateway: exact argv per tool", () => {
     fs.writeFileSync(path.join(dir, "stub-config.json"), JSON.stringify({ log: stub.log, stdout: "msg-3 delivered\n", copyTo: seen }));
     const document = "kind: notification\n# Doc\n\n- item\n";
     const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
-      call(2, "xfer_send", { target: "peer", summary: "s", document, kind: "task" }),
+      call(2, "xfer_send", { target: "peer", summary: "s", document, kind: "notification" }),
     ]);
     assert.equal(result.frames[0]?.result.isError, false);
     assert.equal(fs.readFileSync(seen, "utf-8"), document);
@@ -206,7 +221,7 @@ describe("mcp-gateway: exact argv per tool", () => {
     const dir = freshDir();
     const stub = stubAdapterd(dir, { stderr: '❌ send to "peer" failed: peer "peer" not found not-delivered\n', code: 1 });
     const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
-      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "task" }),
+      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "notification" }),
     ]);
     const frame = result.frames[0];
     assert.equal(frame?.result.isError, true);
@@ -219,7 +234,7 @@ describe("mcp-gateway: exact argv per tool", () => {
     const dir = freshDir();
     const stub = stubAdapterd(dir, { stderr: '❌ send to "peer" failed: ack timeout unknown\n', code: 1 });
     const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
-      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "task" }),
+      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "notification" }),
     ]);
     const content = result.frames[0]?.result.structuredContent;
     assert.equal(result.frames[0]?.result.isError, true);
@@ -231,7 +246,7 @@ describe("mcp-gateway: exact argv per tool", () => {
     const dir = freshDir();
     const stub = stubAdapterd(dir, { stderr: "something went sideways\n", code: 1 });
     const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
-      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "task" }),
+      call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "notification" }),
     ]);
     const content = result.frames[0]?.result.structuredContent;
     assert.equal(content.outcome, "unknown");
@@ -243,7 +258,7 @@ describe("mcp-gateway: exact argv per tool", () => {
     for (const [stdout, stderr, code] of [["out-1 delivered\n", "", 0], ["out-2 queued\n", "", 0], ["", "boom\n", 1], ["garbage\n", "", 0]]) {
       const stub = stubAdapterd(freshDir(), { stdout, stderr, code });
       const result = await speak(["--name", "host-a", "--dir", path.dirname(stub.log), "--xfer-adapterd", stub.path], [
-        call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "task" }),
+        call(2, "xfer_send", { target: "peer", summary: "s", document: "d", kind: "notification" }),
       ]);
       assert.equal(OUTCOME_VALUES.includes(result.frames[0]?.result.structuredContent.outcome), true);
     }
@@ -274,8 +289,8 @@ describe("mcp-gateway: exact argv per tool", () => {
   it("buildCommand is the single place argv is built", () => {
     const options = { name: "host-a", dir: "/tmp/x", adapterd: "/bin/adapterd" };
     assert.deepEqual(
-      buildCommand("xfer_send", { target: "peer", summary: "s", kind: "task" }, options, "/tmp/doc.md"),
-      ["/bin/adapterd", "send", "peer", "/tmp/doc.md", "s", "--kind", "task", "--from", "host-a", "--dir", "/tmp/x"],
+      buildCommand("xfer_send", { target: "peer", summary: "s", kind: "notification" }, options, "/tmp/doc.md"),
+      ["/bin/adapterd", "send", "peer", "/tmp/doc.md", "s", "--kind", "notification", "--from", "host-a", "--dir", "/tmp/x"],
     );
     assert.deepEqual(buildCommand("xfer_list", {}, options, null), ["/bin/adapterd", "list", "--json", "--dir", "/tmp/x"]);
     assert.throws(() => buildCommand("xfer_nope", {}, options, null), /unknown tool/);
@@ -288,7 +303,7 @@ describe("mcp-gateway: stdout purity", () => {
     const stub = stubAdapterd(dir, { stdout: "not json at all\n", stderr: "noise on stderr\n", code: 1 });
     const result = await speak(["--name", "host-a", "--dir", dir, "--xfer-adapterd", stub.path], [
       initialize,
-      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "xfer_send", arguments: { target: "peer", summary: "s", document: "d", kind: "task" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "xfer_send", arguments: { target: "peer", summary: "s", document: "d", kind: "notification" } } },
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "xfer_list", arguments: {} } },
       { jsonrpc: "2.0", id: 4, method: "no/such/method" },
       { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "no-such-tool", arguments: {} } },

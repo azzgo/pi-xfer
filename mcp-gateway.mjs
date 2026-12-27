@@ -33,9 +33,9 @@ const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const KIND_SCHEMA = {
   type: "string",
-  enum: ["task", "notification"],
+  enum: ["notification"],
   description:
-    'What this handoff asks of the target. "task": the target must produce output and returns exactly one conclusion (done, blocked, or needing input). "notification": it asks for nothing and stays silent unless it lacks information or the document conflicts with fact. Never send a handoff whose only purpose is to acknowledge or confirm.',
+    'What this handoff asks of the target. Only "notification" is allowed: it informs the target and asks for nothing, staying silent unless it lacks information or the document conflicts with fact. This gateway is send-only and has no inbox, so it cannot receive a reply — a "task" would oblige the target to answer a name that cannot listen. Never send a handoff whose only purpose is to acknowledge or confirm.',
 };
 
 const SEND_HINT =
@@ -51,7 +51,7 @@ const TOOLS = [
     name: "xfer_send",
     title: "Send a handoff to a local agent",
     description:
-      `Send a one-way handoff markdown document to another agent on this machine, over its local xfer socket; returns immediately with a handoff outcome (no reply wait). Call xfer_list first for target names. ${SEND_HINT}`,
+      `Send a one-way notification handoff markdown document to another agent on this machine, over its local xfer socket; returns immediately with a handoff outcome (no reply wait). The gateway cannot receive replies, so if results must come back, name a reachable return address in the document. Call xfer_list first for target names. ${SEND_HINT}`,
     inputSchema: {
       type: "object",
       properties: {
@@ -68,7 +68,7 @@ const TOOLS = [
     name: "xfer_mesh_send",
     title: "Send a handoff to a mesh node",
     description:
-      `Send a one-way handoff markdown document to an xfer node on the cross-machine mesh; returns immediately with a handoff outcome (no reply wait). Use the mesh only when the user names a mesh node, never as a silent fallback. ${SEND_HINT}`,
+      `Send a one-way notification handoff markdown document to an xfer node on the cross-machine mesh; returns immediately with a handoff outcome (no reply wait). The gateway cannot receive replies, so if results must come back, name a reachable return address in the document. Use the mesh only when the user names a mesh node, never as a silent fallback. ${SEND_HINT}`,
     inputSchema: {
       type: "object",
       properties: {
@@ -277,7 +277,16 @@ function listResult(run) {
   return { isError: false, text: run.stdout.trim(), payload: { targets } };
 }
 
+function notificationOnlyRefusal(args, options) {
+  const detail =
+    `this xfer gateway is send-only and has no inbox: it can only send kind "notification". A "task" would ` +
+    `oblige the target to reply to "${options.name}", which cannot receive. If results must come back, state ` +
+    "a reachable return address in the document instead.";
+  return { isError: true, text: detail, payload: { outcome: "not-delivered", detail, target: String(args.target ?? "") } };
+}
+
 async function callTool(name, args, options, exec) {
+  if (name !== "xfer_list" && args.kind !== "notification") return notificationOnlyRefusal(args, options);
   const documentPath = name === "xfer_list" ? null : writeTempDocument(process.pid + "-" + Date.now(), String(args.document ?? ""));
   try {
     const argv = buildCommand(name, args, options, documentPath);
@@ -309,8 +318,11 @@ async function dispatch(message, options, exec) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
         instructions:
-          `xfer gateway for "${options.name}". Tools send one-way handoffs to other agents and list the ones ` +
-          "reachable on this machine. A handoff never waits for a reply; the target's answer, if any, arrives as a handoff of its own.",
+          `xfer gateway for "${options.name}". Tools send one-way notification handoffs to other agents and list ` +
+          "the ones reachable on this machine. This gateway is send-only: it binds no socket and has no inbox, " +
+          `so it cannot receive replies — never promise or await a reply to "${options.name}". If a result must ` +
+          "come back, state in the document where it should be delivered (a reachable node name); a reply " +
+          "addressed to this gateway is undeliverable.",
       },
     };
   }

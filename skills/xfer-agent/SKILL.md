@@ -101,7 +101,7 @@ file and no launch command:
 Two things to know before choosing it: `--name` is required (a send-only
 gateway binds no socket, so a collision cannot be detected), and a host that
 adopts it is **invisible in `/xfer list`** until something binds a socket with
-`xfer-adapterd up`. It also cannot receive — there is no inbox behind it.
+`xfer-adapterd up`. It also cannot receive — there is no inbox behind it, so it only sends `notification` handoffs; a `task` reply addressed to the gateway name would be undeliverable.
 Details: `docs/guides/mcp-gateway.md` in the pi-xfer repo.
 
 ## Cross-machine (mesh) sends

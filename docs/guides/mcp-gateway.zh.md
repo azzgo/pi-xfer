@@ -60,7 +60,7 @@ stdio 意味着进程归宿主所有，所以**每个宿主会话**有一个 gat
 
 **`--name` 必填且永不推导。** 只发送的 gateway 不绑定任何东西，所以名字冲突无法像
 重复的守护进程那样被抓住（`claimEndpoint`）——只能在启动时拒绝。`xfer-adapterd
-install` 生成的那个名字就是正确的名字。
+install` 生成的那个名字就是正确的名字。它只是一个身份，不是回复地址：gateway 不绑定 socket，所以除非别的进程绑定了这个名字，发往它的回复都会失败。
 
 `--no-preflight` **刻意不作为工具参数**。它是留给调试引擎的人用的；模型不应该伸手
 去拿它，所以 gateway 从不提供它。
@@ -97,6 +97,11 @@ handoff 很可能已经到达；把它报成“未发送”会让模型重发，
 有一个活着的 runner）*不是*失败——handoff 已经入队，引擎会在下一次发送时把它放上去。
 它写到 stderr，退出码保持 0。
 
+**只发送意味着只发 notification。** 两个发送工具只接受 `kind: "notification"`，
+除此之外一律拒绝；`task` 会在 fork CLI 之前就被拒。task 会要求目标向
+`from` 那个名字回发恰好一份结论，而这个 gateway 在那个名字背后没有 inbox——
+回复不可达。如果确实需要结果回来，请在文档里写明，并指名一个可达的节点。
+
 `xfer_list` 接收 `{}`，返回 `{ targets: [{ name, sessionName, cwd,
 status }] }`。**仅限本地**——mesh 节点由 xfer 扩展列出，不在这里。
 
@@ -107,6 +112,10 @@ gateway 自己把 handoff 文档写到临时文件，与 `xfer_to` 完全一样�
 
 没有 inbox、没有 `xfer_inbox`、也没有 `--on-handoff`。采用这个 gateway 的宿主仍然
 只会*发送*。任何期待入站投递的东西都会一无所获，本文档也不得暗示相反的情况。
+
+同一个事实也排除了 `task` handoff：它向目标承诺了一条回传路径，但 `from`
+那个名字背后没有 socket。接收方尝试回复只会得到 `peer "..." not found`。
+请发 `notification`；如果需要结果回来，就在文档里指名一个可达的返回地址。
 
 ## 发现能力需要一个新的子命令
 

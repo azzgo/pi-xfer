@@ -63,7 +63,7 @@ For an npm-installed pi-xfer the path is
 **`--name` is required and never derived.** A send-only gateway binds nothing,
 so a name collision cannot be caught the way a duplicate daemon is
 (`claimEndpoint`) — it has to be refused at startup instead. The name that
-`xfer-adapterd install` generates is the right one.
+`xfer-adapterd install` generates is the right one. It is an identity, not a reply address: the gateway binds no socket, so a reply sent to this name fails unless something else binds it.
 
 `--no-preflight` is **deliberately not a tool parameter**. It exists for a
 human debugging the engine; a model should not reach for it, so the gateway
@@ -104,6 +104,12 @@ target's pool does hold a live runner) is *not* a failure — the handoff was
 queued and the engine places it on the next send. It goes to stderr and leaves
 the exit code at 0.
 
+**Send-only means notifications only.** Both send tools accept `kind: "notification"` and
+nothing else; a `task` is refused before the CLI is forked. A task obliges the
+target to send exactly one reply to the `from` name, and this gateway has no
+inbox behind that name — the reply would be undeliverable. If results must come
+back, say so in the document and name a reachable node to send them to.
+
 `xfer_list` takes `{}` and returns `{ targets: [{ name, sessionName, cwd,
 status }] }`. **Local only** — mesh nodes are listed by the xfer extension, not
 here.
@@ -116,6 +122,11 @@ The gateway writes the handoff document to a temp file itself, exactly as
 There is no inbox, no `xfer_inbox` and no `--on-handoff`. A host that adopts the
 gateway still only *sends*. Anything expecting inbound delivery will find
 nothing, and this document must not imply otherwise.
+
+The same fact rules out `task` handoffs: they promise the target a return path,
+but the `from` name has no socket behind it. A receiver that tried to answer
+would get `peer "..." not found`. Send `notification` and name a reachable
+return address in the document if a result is needed.
 
 ## Discovery needed a new subcommand
 
